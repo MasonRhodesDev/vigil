@@ -75,6 +75,16 @@ not sealed off the host: NSS looks the ghost user up through
 kills only lockers that carry its own `VIGIL_ATTACK_RUN`, so a locker the
 user runs from the same build survives it.
 
+`tests/nested/launcher-stop.sh` needs sway, the debug build of
+`vigil-lock` and a systemd user manager, and skips without one. It runs
+`vigil-lock --wait` from a transient user service against headless sway,
+stops that service, and fails unless the locker is still alive and still
+holds the lock. A second scenario names a session bus nobody listens on
+and fails unless the lock still comes up. The system bus address names a
+socket nobody listens on, so the locker never reaches the host's logind.
+The script stops only the unit it started and kills only lockers that
+carry its own work directory on their command line.
+
 Not covered yet: a VT switch away from a locked session. Headless sway
 has no seat session, so there is no VT to switch. The test needs sway on
 a DRM device inside the QEMU guest that `tests/e2e` boots, with
