@@ -189,7 +189,13 @@ when its contract changes.
 confirmed that the session is locked (`--daemonize` remains a compatibility
 alias). It exits 1 when a logind unlock that root asked for lands before the
 compositor confirms the lock, and also when the compositor invalidates the lock, so a caller told
-the session is locked never sees it unlock first. `vigil-lock --warn 10`
+the session is locked never sees it unlock first. When a systemd user manager
+answers on the session bus, `--wait` also moves the detached locker into its own
+transient scope, `vigil-lock-<pid>.scope`, before it returns, so a stop or
+restart of the unit that ran `vigil-lock --wait` leaves the lock in place.
+Without a user manager, or when the move fails or takes longer than 2 s, the
+session still locks, the locker stays in the launcher's cgroup, and
+`vigil-lock` says so on stderr. `vigil-lock --warn 10`
 presents a cancelable, capture-free idle warning before locking. It requests `ext-background-effect-v1` blur when available and uses a
 tint-only fallback otherwise. Activity before commitment exits 3. `--no-warn`,
 manual lock, and suspend paths run a short **non-cancelable** frost transition

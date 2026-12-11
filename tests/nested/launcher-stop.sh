@@ -133,6 +133,8 @@ XDG_RUNTIME_DIR=$HOST_RUNTIME DBUS_SESSION_BUS_ADDRESS=$HOST_BUS \
 granted "$WORK/granted-l1" L1
 L1=$(locker)
 [ -n "$L1" ] || { echo "FAIL: L1: no locker is running"; exit 1; }
+grep -q "stays in the launcher's cgroup" "$WORK/lock.log" &&
+    bad "L1: --wait returned before the user manager moved the locker"
 L1_CGROUP=$(cgroup_of "$L1")
 echo "  locker cgroup: $L1_CGROUP"
 case $L1_CGROUP in
