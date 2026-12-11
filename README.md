@@ -75,6 +75,16 @@ not sealed off the host: NSS looks the ghost user up through
 kills only lockers that carry its own `VIGIL_ATTACK_RUN`, so a locker the
 user runs from the same build survives it.
 
+`tests/nested/launcher-stop.sh` needs sway, the debug build of
+`vigil-lock` and a systemd user manager, and skips without one. It runs
+`vigil-lock --wait` from a transient user service against headless sway,
+stops that service, and fails unless the locker is still alive and still
+holds the lock. A second scenario names a session bus nobody listens on
+and fails unless the lock still comes up. The system bus address names a
+socket nobody listens on, so the locker never reaches the host's logind.
+The script stops only the unit it started and kills only lockers that
+carry its own work directory on their command line.
+
 Not covered yet: a VT switch away from a locked session. Headless sway
 has no seat session, so there is no VT to switch. The test needs sway on
 a DRM device inside the QEMU guest that `tests/e2e` boots, with
@@ -179,7 +189,13 @@ when its contract changes.
 confirmed that the session is locked (`--daemonize` remains a compatibility
 alias). It exits 1 when a logind unlock that root asked for lands before the
 compositor confirms the lock, and also when the compositor invalidates the lock, so a caller told
-the session is locked never sees it unlock first. `vigil-lock --warn 10`
+the session is locked never sees it unlock first. When a systemd user manager
+answers on the session bus, `--wait` also moves the detached locker into its own
+transient scope, `vigil-lock-<pid>.scope`, before it returns, so a stop or
+restart of the unit that ran `vigil-lock --wait` leaves the lock in place.
+Without a user manager, or when the move fails or takes longer than 2 s, the
+session still locks, the locker stays in the launcher's cgroup, and
+`vigil-lock` says so on stderr. `vigil-lock --warn 10`
 presents a cancelable, capture-free idle warning before locking. It requests `ext-background-effect-v1` blur when available and uses a
 tint-only fallback otherwise. Activity before commitment exits 3. `--no-warn`,
 manual lock, and suspend paths run a short **non-cancelable** frost transition

@@ -1328,9 +1328,15 @@ fn detach_and_wait_for_lock(ready_fd: Option<OwnedFd>) -> ! {
         unsafe { command.pre_exec(detach) };
         let mut child = command.spawn().map_err(|e| format!("spawn locker: {e}"))?;
         drop(command);
+        let scope = own_scope::ScopeMove::begin(child.id());
         let mut byte = [0u8; 1];
         match parent_end.read_exact(&mut byte) {
             Ok(()) => {
+                if let Err(e) = scope.settle() {
+                    vigil_log::say!(
+                        "vigil-lock: the locker stays in the launcher's cgroup, so a stop of the launcher kills the lock: {e}"
+                    );
+                }
                 signal_ready_fd(ready_fd);
                 Ok(0)
             }
@@ -1675,6 +1681,8 @@ fn main() {
     }
     span_lines::exit(outcome.exit_code());
 }
+
+mod own_scope;
 
 #[cfg(test)]
 mod logind_forgery;
