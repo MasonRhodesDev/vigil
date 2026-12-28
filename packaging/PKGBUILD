@@ -2,7 +2,7 @@
 
 pkgname=vigil
 pkgver=0.5.1
-pkgrel=1
+pkgrel=2
 pkgdesc="Compositor-less greetd greeter and matching session lockscreen"
 arch=('x86_64' 'aarch64')
 url="https://github.com/MasonRhodesDev/vigil"
