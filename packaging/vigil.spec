@@ -1,7 +1,7 @@
 %bcond_without check
 
 Name:           vigil
-Version:        0.5.0
+Version:        0.5.1
 Release:        1%{?dist}
 Summary:        Compositor-less greetd greeter and matching session lockscreen
 License:        GPL-3.0-only
@@ -96,6 +96,21 @@ getent group monitor-profiles >/dev/null || groupadd -r monitor-profiles || :
 %dir %attr(2775,root,monitor-profiles) %{_sysconfdir}/monitor-profiles
 
 %changelog
+* Mon Dec 28 2026 Mason Rhodes <mrhodesdev@gmail.com> - 0.5.1-1
+- Security: update zbus, the D-Bus library, for RUSTSEC-2026-0724. Another
+  local account could cut the greeter or the lock screen off from system
+  messages. The session stayed locked (#159).
+- Security: update serde_json and url for RUSTSEC-2026-0592,
+  RUSTSEC-2026-0649, RUSTSEC-2026-0650 and RUSTSEC-2026-0659 (#158).
+- vigil-lock --wait moves the lock screen into its own systemd scope, so a
+  stop or restart of the program that started it, such as an idle daemon,
+  no longer kills the lock screen and leaves the session locked with nothing
+  to unlock it (#158).
+- The lock screen clock turns as each minute starts, where it could be up to
+  59 seconds late, and follows a time zone change made while locked (#153).
+- The lock screen draws at most once a frame, so it redraws far less while
+  it checks a password (#153).
+
 * Thu Nov 19 2026 Mason Rhodes <mrhodesdev@gmail.com> - 0.5.0-1
 - Automatic login needs one Enter after the upgrade. The greeter opens no
   PAM conversation until Enter, so Esc or a user switch before a submit no
