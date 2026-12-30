@@ -1,8 +1,8 @@
 %bcond_without check
 
 Name:           vigil
-Version:        0.5.1
-Release:        2%{?dist}
+Version:        0.5.2
+Release:        1%{?dist}
 Summary:        Compositor-less greetd greeter and matching session lockscreen
 License:        GPL-3.0-only
 URL:            https://github.com/MasonRhodesDev/vigil
@@ -98,6 +98,11 @@ getent group monitor-profiles >/dev/null || groupadd -r monitor-profiles || :
 %dir %attr(2775,root,monitor-profiles) %{_sysconfdir}/monitor-profiles
 
 %changelog
+* Tue Dec 29 2026 Mason Rhodes <mrhodesdev@gmail.com> - 0.5.2-1
+- Security: update zbus, the D-Bus library, for RUSTSEC-2026-0740. Another
+  local account could cut the greeter or the lock screen off from system
+  messages, or make it use much memory. The session stayed locked (#163).
+
 * Mon Dec 28 2026 Mason Rhodes <mrhodesdev@gmail.com> - 0.5.1-2
 - Require libwayland-client, which vigil-lock loads at run time. The package
   tests need it too, so 0.5.1-1 did not build for Fedora.
