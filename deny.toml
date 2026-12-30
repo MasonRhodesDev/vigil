@@ -1,9 +1,11 @@
 [advisories]
 version = 2
 yanked = "deny"
+unsound = "all"
 ignore = [
     { id = "RUSTSEC-2026-0192", reason = "expires 2027-02-19: ttf-parser, unmaintained; pinned by slint 1.17's renderer tree" },
     { id = "RUSTSEC-2026-0196", reason = "expires 2027-02-19: cgmath, unmaintained; pinned by slint 1.17's renderer tree" },
+    { id = "RUSTSEC-2026-0197", reason = "expires 2027-02-19: cgmath swap_columns with equal indices; no fixed version, held by smithay 0.7, and neither smithay nor vigil calls it" },
     { id = "RUSTSEC-2026-0206", reason = "expires 2027-02-19: rustybuzz, unmaintained; pinned by slint 1.17's renderer tree" },
     { id = "RUSTSEC-2026-0370", reason = "expires 2027-02-19: zvariant, merged into zbus 6; held at zbus 5 by slint 1.17.1/1.18.1 wasm32-only winit backend" },
     { id = "RUSTSEC-2026-0371", reason = "expires 2027-02-19: zbus_names, merged into zbus 6; held at zbus 5 by slint 1.17.1/1.18.1 wasm32-only winit backend" },
