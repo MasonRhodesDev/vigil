@@ -15,6 +15,17 @@ jobs:
   security:
     uses: MasonRhodesDev/packaging-workflows/.github/workflows/security.yml@3d0c5630674f086918226d0140c51b97887c799f # v1
 
+  fuzz:
+    name: cargo-deny fuzz (advisories, bans, sources)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
+      - uses: EmbarkStudios/cargo-deny-action@3c6349835b2b7b196a839186cb8b78e02f7b5f25
+        with:
+          manifest-path: ./fuzz/Cargo.toml
+          arguments: --all-features --config deny.toml
+          command-arguments: advisories bans sources
+
   advisory-expiry:
     runs-on: ubuntu-latest
     steps:
