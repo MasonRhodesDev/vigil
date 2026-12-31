@@ -1041,10 +1041,13 @@ fn play_scenario(platform: VigilPlatform, source: &str) -> Result<ScenarioResult
     simulator.update();
     simulator.settle();
     for command in &fixture.commands {
-        control::parse(command)
+        let export = control::parse(command)
             .and_then(|command| simulator.execute(command))
             .map_err(|error| format!("scenario command {command:?}: {error}"))?;
         simulator.settle();
+        if let Some(path) = export {
+            simulator.export(&path)?;
+        }
     }
     let mode = format!("{:?}", simulator.mode);
     let phase = simulator.warning_phase();

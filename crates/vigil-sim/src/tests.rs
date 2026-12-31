@@ -584,3 +584,26 @@ fn a_click_on_the_board_runs_the_button_under_it() {
     click(&mut simulator, "PAUSE / RESUME");
     assert_eq!(simulator.mode, Mode::Lock);
 }
+
+#[test]
+fn a_scenario_writes_the_frame_it_reports() {
+    let platform = VigilPlatform::install().unwrap();
+    let path = std::env::temp_dir().join(format!("vigil-sim-export-{}.png", std::process::id()));
+    let source = format!(
+        "mode = \"lock\"\ncommands = [\"preset dual-landscape\", \"drawer open\", \"export {}\"]\n",
+        path.display()
+    );
+    let result = play_scenario(platform, &source).unwrap();
+    let image = image::open(&path).unwrap().into_rgba8();
+    std::fs::remove_file(&path).unwrap();
+    assert_eq!(image.dimensions(), (WIDTH, HEIGHT));
+    let written: Vec<u32> = image
+        .into_raw()
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|[red, green, blue, _]| u32::from_be_bytes([0, *red, *green, *blue]))
+        .collect();
+    assert_eq!(frame_hash(&written), result.frame_hash);
+    assert_eq!(result.outputs.len(), 2);
+}
