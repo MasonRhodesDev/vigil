@@ -6,18 +6,21 @@ use std::io::{Read, Write};
 use std::num::NonZeroU32;
 use std::os::unix::fs::FileTypeExt;
 use std::os::unix::net::UnixListener;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use backdrop::{Backdrops, Blend};
-use control::ControlCommand;
+use compose::Stage;
+use control::{ControlCommand, Pick};
+use outputs::{OutputState, Outputs};
+use scene::Look;
 use serde::Deserialize;
 use softbuffer::{Context, Surface};
-use vigil_core::{AuthUi, FrameTarget, InputEvent, KeyText, OutputId};
-use vigil_flow::{FlowCmd, FlowEvent, FlowPhase, LockFlow, Now};
-use vigil_theme::Theme;
-use vigil_ui::{OutputWindow, VigilPlatform};
+use vigil_core::{InputEvent, KeyText, OutputId};
+use vigil_flow::{ElementSample, FlowCmd, FlowEvent, FlowPhase, LockFlow, Now};
+use vigil_ui::VigilPlatform;
 use winit::application::ApplicationHandler;
 use winit::dpi::{PhysicalPosition, PhysicalSize};
 use winit::event::{ElementState, MouseButton, WindowEvent};
@@ -27,11 +30,17 @@ use winit::window::{Window, WindowAttributes, WindowId};
 
 mod backdrop;
 mod board;
+mod compose;
 mod control;
 mod draw;
+mod outputs;
+mod scene;
+#[cfg(test)]
+mod tests;
 
 const WIDTH: u32 = 1280;
 const HEIGHT: u32 = 800;
+const ANIMATION_FRAME: Duration = Duration::from_millis(16);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Mode {
@@ -55,10 +64,10 @@ struct SimArgs {
     mode: Mode,
     paused: bool,
     at: Duration,
-    state_file: Option<std::path::PathBuf>,
-    config: Option<std::path::PathBuf>,
-    control_socket: Option<std::path::PathBuf>,
-    scenario: Option<std::path::PathBuf>,
+    state_file: Option<PathBuf>,
+    config: Option<PathBuf>,
+    control_socket: Option<PathBuf>,
+    scenario: Option<PathBuf>,
 }
 
 impl SimArgs {
@@ -123,7 +132,7 @@ impl SimArgs {
     }
 }
 
-fn load_preview_config(path: &std::path::Path) -> vigil_config::Lock {
+fn load_preview_config(path: &Path) -> vigil_config::Lock {
     let source = fs::read_to_string(path).unwrap_or_else(|error| {
         vigil_log::say!("vigil-sim: {}: {error}", path.display());
         std::process::exit(2);
@@ -150,48 +159,68 @@ fn usage(error: &str) -> ! {
     std::process::exit(if error.is_empty() { 0 } else { 2 });
 }
 
-struct Simulator {
-    mode: Mode,
-    platform: VigilPlatform,
-    window: Option<Arc<Window>>,
-    context: Option<Context<Arc<Window>>>,
-    surface: Option<Surface<Arc<Window>, Arc<Window>>>,
-    pointer: PhysicalPosition<f64>,
-    drawer_open: bool,
-    scene: Option<OutputWindow>,
-    pixels: Vec<u8>,
-    trace: Rc<RefCell<Vec<String>>>,
-    started: Instant,
-    last_tick: Instant,
-    sim_now: Duration,
-    warning: Option<LockFlow>,
-    paused: bool,
-    blur_enabled: bool,
-    backdrops: Backdrops,
-    warning_wait: Option<Duration>,
-    epoch_mono: Instant,
-    epoch_wall: std::time::SystemTime,
-    warning_phase: Option<FlowPhase>,
-    warning_progress: (f32, f32),
-    warning_elements: Vec<vigil_flow::ElementSample>,
-    warning_panel: bool,
-    warning_power: bool,
-    state_file: Option<std::path::PathBuf>,
-    config: Option<vigil_config::Lock>,
-    accept_warning_input: bool,
-    warning_pointer_origin: Option<PhysicalPosition<f64>>,
-    warning_input_after: Instant,
-    last_state: RefCell<String>,
-    warning_visual_key: Option<(u128, bool)>,
-    pending_acks: Vec<PendingAck>,
-}
-
 #[derive(Debug)]
 struct UserCommand(String, std::sync::mpsc::SyncSender<Result<(), String>>);
 
 struct PendingAck {
     sender: std::sync::mpsc::SyncSender<Result<(), String>>,
-    export: Option<std::path::PathBuf>,
+    export: Option<PathBuf>,
+}
+
+struct Simulator {
+    mode: Mode,
+    policy: vigil_config::Lock,
+    outputs: Outputs,
+    backdrops: Backdrops,
+    flow: Option<LockFlow>,
+    progress: (f32, f32),
+    elements: Vec<ElementSample>,
+    paused: bool,
+    blur_enabled: bool,
+    sim_now: Duration,
+    last_tick: Instant,
+    epoch_mono: Instant,
+    epoch_wall: std::time::SystemTime,
+    window: Option<Arc<Window>>,
+    context: Option<Context<Arc<Window>>>,
+    surface: Option<Surface<Arc<Window>, Arc<Window>>>,
+    canvas: Vec<u32>,
+    composed: Option<(Stage, u64)>,
+    wake_at: Option<Instant>,
+    drawer_open: bool,
+    pointer: PhysicalPosition<f64>,
+    hovered: Option<OutputId>,
+    accept_warning_input: bool,
+    warning_pointer_origin: Option<PhysicalPosition<f64>>,
+    warning_input_after: Instant,
+    trace: Rc<RefCell<Vec<String>>>,
+    state_file: Option<PathBuf>,
+    last_state: RefCell<String>,
+    pending_acks: Vec<PendingAck>,
+}
+
+fn preview_policy(config: Option<vigil_config::Lock>) -> vigil_config::Lock {
+    let mut policy = config.unwrap_or_default();
+    if policy.warning.duration_ms == 0 {
+        policy.warning.duration_ms = 10_000;
+    }
+    policy.grace_secs = 0;
+    policy
+}
+
+fn blank_canvas() -> Vec<u32> {
+    vec![0; (WIDTH * HEIGHT) as usize]
+}
+
+fn phase_label(phase: FlowPhase) -> String {
+    match phase {
+        FlowPhase::PreLock => "prelock".into(),
+        FlowPhase::Committing => "committing".into(),
+        FlowPhase::Locked => "locked".into(),
+        FlowPhase::RevealPending => "reveal_pending".into(),
+        FlowPhase::Revealing => "revealing".into(),
+        FlowPhase::Done(outcome) => format!("done:{}", format!("{outcome:?}").to_lowercase()),
+    }
 }
 
 impl Simulator {
@@ -200,44 +229,49 @@ impl Simulator {
         platform: VigilPlatform,
         paused: bool,
         at: Duration,
-        state_file: Option<std::path::PathBuf>,
+        state_file: Option<PathBuf>,
         config: Option<vigil_config::Lock>,
     ) -> Self {
-        Self {
-            mode,
+        let trace: Rc<RefCell<Vec<String>>> = Rc::default();
+        let messages = trace.clone();
+        let outputs = Outputs::new(
             platform,
+            Rc::new(move |message| messages.borrow_mut().push(format!("ui: {message:?}"))),
+        );
+        let now = Instant::now();
+        let mut simulator = Self {
+            mode,
+            policy: preview_policy(config),
+            outputs,
+            backdrops: Backdrops::default(),
+            flow: None,
+            progress: (0.0, 0.0),
+            elements: Vec::new(),
+            paused,
+            blur_enabled: true,
+            sim_now: at,
+            last_tick: now,
+            epoch_mono: now,
+            epoch_wall: std::time::SystemTime::now(),
             window: None,
             context: None,
             surface: None,
-            pointer: PhysicalPosition::new(0.0, 0.0),
+            canvas: blank_canvas(),
+            composed: None,
+            wake_at: None,
             drawer_open: false,
-            scene: None,
-            pixels: vec![0; (WIDTH * HEIGHT * 4) as usize],
-            trace: Rc::new(RefCell::new(Vec::new())),
-            started: Instant::now(),
-            last_tick: Instant::now(),
-            sim_now: at,
-            warning: None,
-            paused,
-            blur_enabled: true,
-            backdrops: Backdrops::default(),
-            warning_wait: None,
-            epoch_mono: Instant::now(),
-            epoch_wall: std::time::SystemTime::now(),
-            warning_phase: None,
-            warning_progress: (0.0, 0.0),
-            warning_elements: Vec::new(),
-            warning_panel: false,
-            warning_power: false,
-            state_file,
-            config,
+            pointer: PhysicalPosition::new(0.0, 0.0),
+            hovered: None,
             accept_warning_input: false,
             warning_pointer_origin: None,
-            warning_input_after: Instant::now(),
+            warning_input_after: now,
+            trace,
+            state_file,
             last_state: RefCell::new(String::new()),
-            warning_visual_key: None,
             pending_acks: Vec::new(),
-        }
+        };
+        simulator.enter_mode();
+        simulator
     }
 
     fn record(&self, message: impl Into<String>) {
@@ -247,33 +281,29 @@ impl Simulator {
         self.write_state();
     }
 
-    fn phase_label(phase: FlowPhase) -> String {
-        match phase {
-            FlowPhase::PreLock => "prelock".into(),
-            FlowPhase::Committing => "committing".into(),
-            FlowPhase::Locked => "locked".into(),
-            FlowPhase::RevealPending => "reveal_pending".into(),
-            FlowPhase::Revealing => "revealing".into(),
-            FlowPhase::Done(outcome) => format!("done:{}", format!("{outcome:?}").to_lowercase()),
-        }
+    fn warning_phase(&self) -> Option<String> {
+        (self.mode == Mode::Warning)
+            .then(|| self.flow.as_ref().map(LockFlow::phase).map(phase_label))
+            .flatten()
     }
 
     fn write_state(&self) {
         let Some(path) = self.state_file.as_ref() else {
             return;
         };
-        let phase = self.warning_phase.map(Self::phase_label);
         let body = format!(
-            "{{\n  \"mode\": \"{:?}\",\n  \"warning_phase\": {},\n  \"time_ms\": {},\n  \"frost\": {:.4},\n  \"wallpaper\": {:.4},\n  \"panel_visible\": {},\n  \"paused\": {},\n  \"blur_enabled\": {},\n  \"drawer_open\": {}\n}}\n",
+            "{{\n  \"mode\": \"{:?}\",\n  \"warning_phase\": {},\n  \"time_ms\": {},\n  \"frost\": {:.4},\n  \"wallpaper\": {:.4},\n  \"panel_visible\": {},\n  \"paused\": {},\n  \"blur_enabled\": {},\n  \"drawer_open\": {},\n  \"outputs\": {}\n}}\n",
             self.mode,
-            phase.map_or_else(|| "null".into(), |value| format!("\"{value}\"")),
+            self.warning_phase()
+                .map_or_else(|| "null".into(), |value| format!("\"{value}\"")),
             self.sim_now.as_millis(),
-            self.warning_progress.0,
-            self.warning_progress.1,
-            self.warning_panel,
+            self.progress.0,
+            self.progress.1,
+            self.outputs.panel_visible(),
             self.paused,
             self.blur_enabled,
-            self.drawer_open
+            self.drawer_open,
+            serde_json::to_string(&self.outputs.states()).expect("serialize output states")
         );
         if *self.last_state.borrow() == body {
             return;
@@ -285,306 +315,152 @@ impl Simulator {
         }
     }
 
-    fn create_scene(&mut self) {
-        let theme = Theme::load_or_default(None);
-        let component = theme.instantiate().expect("instantiate embedded theme");
-        let adapter = self.platform.claim_last_adapter().expect("theme adapter");
-        let mut scene = OutputWindow::new(OutputId(1), WIDTH, HEIGHT, 1.0, adapter, component)
-            .expect("create simulated output");
-        scene.set_cursor_visible(false);
-        scene.set_clock("13:37");
-        scene.set_user_name("alice");
-        vigil_ui::apply_kit_tokens_from_disk(&mut scene, "dark");
-        match self.mode {
-            Mode::Login => {
-                scene.set_panel_visible(true);
-                scene.set_power_visible(true);
-                scene.set_users(&["alice".into(), "Manual entry".into()]);
-                scene.set_user_index(0);
-                scene.set_sessions(&["Hyprland".into(), "Test session".into()]);
-                scene.set_session_index(0);
-                scene.show_prompt("Password:", true);
-            }
-            Mode::Lock => {
-                let wallpaper = self.backdrops.frame((WIDTH, HEIGHT), Blend::LOCKED);
-                scene.set_background_pixels(wallpaper, WIDTH, HEIGHT);
-                scene.set_panel_visible(true);
-                scene.set_power_visible(false);
-                scene.set_users(&["alice".into()]);
-                scene.set_sessions(&[]);
-                scene.show_prompt("Password:", true);
-                scene.set_status_banner("SIMULATED LOCK, host session unaffected");
-            }
-            Mode::Warning => {
-                let desktop = self.backdrops.frame((WIDTH, HEIGHT), Blend::new(0.0, 0.0));
-                scene.set_background_pixels(desktop, WIDTH, HEIGHT);
-                scene.set_panel_visible(false);
-                scene.set_power_visible(false);
-                scene.set_users(&[]);
-                scene.set_sessions(&[]);
-                scene.show_info("SIMULATED WARNING, press any key to cancel");
-                scene.set_status_banner("Frost stage (simulated compositor blur)");
-                let mut policy = self.config.clone().unwrap_or_default();
-                if policy.warning.duration_ms == 0 {
-                    policy.warning.duration_ms = 10_000;
-                }
-                policy.grace_secs = 0;
-                let (flow, boot) = LockFlow::new(
-                    Now {
-                        elapsed: Duration::ZERO,
-                        mono: self.epoch_mono,
-                        wall: self.epoch_wall,
-                    },
-                    &policy,
-                    None,
-                );
-                self.last_tick = Instant::now();
-                self.warning = Some(flow);
-                self.warning_phase = self.warning.as_ref().map(LockFlow::phase);
-                self.warning_progress = (0.0, 0.0);
-                self.warning_elements = Vec::new();
-                self.warning_panel = false;
-                self.warning_power = false;
-                self.run_flow(boot);
-                self.accept_warning_input = false;
-                self.warning_pointer_origin = None;
-                self.warning_visual_key = None;
-                self.warning_input_after = Instant::now() + Duration::from_secs(1);
-            }
-        }
-        let trace = self.trace.clone();
-        scene.on_ui_message(Rc::new(move |message| {
-            trace.borrow_mut().push(format!("ui: {message:?}"));
-        }));
-        self.scene = Some(scene);
-        self.write_state();
-        if let Some(window) = self.window.as_ref() {
-            window.set_title(&format!(
-                "Vigil Simulation, {:?}, HOST SESSION UNAFFECTED",
-                self.mode
-            ));
-            window.request_redraw();
-        }
+    fn title(&self) -> String {
+        format!("Vigil Simulation, {:?}, HOST SESSION UNAFFECTED", self.mode)
     }
 
-    fn dispatch(&mut self, event: InputEvent) {
-        self.trace.borrow_mut().push(format!("input: {event:?}"));
-        if self.mode == Mode::Warning
-            && !self.paused
-            && !self.drawer_open
-            && self.accept_warning_input
-            && self.warning.is_some()
-        {
-            let cmds = self.step_flow(FlowEvent::Input(event));
-            self.run_flow(cmds);
-            return;
-        }
-        if let Some(scene) = self.scene.as_mut() {
-            scene.dispatch(event);
-        }
+    fn redraw(&mut self) {
+        self.wake_at = None;
         if let Some(window) = self.window.as_ref() {
             window.request_redraw();
         }
     }
 
-    fn pointer_position(&self, position: PhysicalPosition<f64>) -> (f64, f64) {
-        let Some(window) = self.window.as_ref() else {
-            return (position.x, position.y);
-        };
-        let size = window.inner_size();
-        let x = position.x * f64::from(WIDTH) / f64::from(size.width.max(1));
-        let y = position.y * f64::from(HEIGHT) / f64::from(size.height.max(1));
-        (x, y)
+    fn select_mode(&mut self, mode: Mode) {
+        self.mode = mode;
+        if mode == Mode::Warning {
+            self.sim_now = Duration::ZERO;
+        }
+        self.enter_mode();
+        self.record(format!("state: {mode:?}"));
     }
 
-    fn render(&mut self) {
-        let Some(scene) = self.scene.as_mut() else {
-            return;
-        };
-        vigil_ui::advance_timers();
-        let drew = scene.render_if_needed(FrameTarget {
-            buffer: &mut self.pixels,
-            width: WIDTH,
-            height: HEIGHT,
-            stride: (WIDTH * 4) as usize,
-            damage: None,
-        });
-        if !drew
-            && self.started.elapsed().as_millis() > 100
-            && !self.drawer_open
-            && self.pending_acks.is_empty()
-        {
-            return;
-        }
-        let Some(surface) = self.surface.as_mut() else {
-            return;
-        };
-        let size = self.window.as_ref().expect("window").inner_size();
-        surface
-            .resize(
-                NonZeroU32::new(size.width).unwrap(),
-                NonZeroU32::new(size.height).unwrap(),
-            )
-            .expect("resize surface");
-        let mut buffer = surface.buffer_mut().expect("acquire window buffer");
-        let mut canvas: Vec<u32> = self
-            .pixels
-            .as_chunks::<4>()
-            .0
-            .iter()
-            .map(|px| u32::from_le_bytes([px[0], px[1], px[2], 0]))
-            .collect();
-        board::draw_hamburger(&mut canvas);
-        if self.drawer_open {
-            let status = board::Status {
-                mode: self.mode,
-                paused: self.paused,
-                blur: self.blur_enabled,
+    fn enter_mode(&mut self) {
+        self.flow = None;
+        self.progress = (0.0, 0.0);
+        self.elements.clear();
+        self.outputs.rebuild();
+        self.outputs.show_panel(self.mode != Mode::Warning);
+        if self.mode == Mode::Warning {
+            let start = Now {
+                elapsed: Duration::ZERO,
+                mono: self.epoch_mono,
+                wall: self.epoch_wall,
             };
-            board::draw(&mut canvas, &status);
+            let (flow, boot) = LockFlow::new(start, &self.policy, None);
+            self.flow = Some(flow);
+            self.run_flow(boot);
+            self.arm_input();
         }
-        for y in 0..size.height {
-            let source_y = y * HEIGHT / size.height;
-            for x in 0..size.width {
-                let source_x = x * WIDTH / size.width;
-                buffer[(y * size.width + x) as usize] =
-                    canvas[(source_y * WIDTH + source_x) as usize];
-            }
+        self.show_mode();
+    }
+
+    fn arm_input(&mut self) {
+        let now = Instant::now();
+        self.last_tick = now;
+        self.accept_warning_input = false;
+        self.warning_pointer_origin = None;
+        self.warning_input_after = now + Duration::from_secs(1);
+    }
+
+    fn show_mode(&mut self) {
+        self.refresh();
+        if let Some(window) = self.window.as_ref() {
+            window.set_title(&self.title());
         }
-        buffer.present().expect("present simulated output");
-        for ack in self.pending_acks.drain(..) {
-            let result = ack.export.map_or(Ok(()), |path| {
-                let mut rgba = self.pixels.clone();
-                for pixel in rgba.as_chunks_mut::<4>().0 {
-                    pixel[3] = 255;
+        self.redraw();
+    }
+
+    fn refresh(&mut self) {
+        let (frost, wallpaper) = self.progress;
+        let look = Look {
+            mode: self.mode,
+            blend: match self.mode {
+                Mode::Login => None,
+                Mode::Lock => Some(Blend::LOCKED),
+                Mode::Warning => {
+                    let frost = if self.blur_enabled { frost } else { 0.0 };
+                    Some(Blend::new(frost, wallpaper))
                 }
-                image::save_buffer_with_format(
-                    &path,
-                    &rgba,
-                    WIDTH,
-                    HEIGHT,
-                    image::ColorType::Rgba8,
-                    image::ImageFormat::Png,
-                )
-                .map_err(|error| format!("export {}: {error}", path.display()))
-            });
-            let _ = ack.sender.send(result);
+            },
+            elements: &self.elements,
+            banner: match self.mode {
+                Mode::Login => String::new(),
+                Mode::Lock => "SIMULATED LOCK, host session unaffected".into(),
+                Mode::Warning => format!(
+                    "Warning {:.1}s · frost {:.0}% · wallpaper {:.0}%",
+                    self.sim_now.as_secs_f32(),
+                    frost * 100.0,
+                    wallpaper * 100.0
+                ),
+            },
+        };
+        for output in self.outputs.connected_mut() {
+            output
+                .scene
+                .show(&mut output.window, &look, &mut self.backdrops);
         }
     }
 
-    fn update_warning(&mut self) {
-        if self.mode != Mode::Warning {
-            return;
-        }
+    fn timeline_runs(&self) -> bool {
+        self.flow.as_ref().is_some_and(|flow| !flow.settled())
+    }
+
+    fn update(&mut self) {
         let now = Instant::now();
-        if !self.paused {
-            self.sim_now += now.saturating_duration_since(self.last_tick);
-        }
+        let elapsed = now.saturating_duration_since(self.last_tick);
         self.last_tick = now;
-        if self.warning.is_none() {
-            return;
-        }
-        let cmds = self.step_flow(FlowEvent::Tick);
-        self.run_flow(cmds);
-        self.write_state();
-        if self.mode != Mode::Warning {
-            return;
-        }
-        let visual_key = (self.sim_now.as_millis(), self.blur_enabled);
-        if self.warning_visual_key == Some(visual_key) {
-            return;
-        }
-        self.warning_visual_key = Some(visual_key);
-        let (frost, wallpaper) = self.warning_progress;
-        let elements = self.warning_elements.clone();
-        let (panel, power) = (self.warning_panel, self.warning_power);
-        if let Some(scene) = self.scene.as_mut() {
-            scene.set_panel_visible(panel);
-            scene.set_power_visible(power);
-            let blur = if self.blur_enabled { frost } else { 0.0 };
-            let frame = self
-                .backdrops
-                .frame((WIDTH, HEIGHT), Blend::new(blur, wallpaper));
-            scene.set_background_pixels(frame, WIDTH, HEIGHT);
-            scene.set_warning_progress(0.0, 0.0);
-            for element in &elements {
-                scene.set_warning_element(&element.selector, element.progress);
+        if self.timeline_runs() {
+            if !self.paused {
+                self.sim_now += elapsed;
             }
-            scene.set_status_banner(&format!(
-                "Warning {:.1}s · frost {:.0}% · wallpaper {:.0}%",
-                self.sim_now.as_secs_f32(),
-                frost * 100.0,
-                wallpaper * 100.0
-            ));
+            self.raise(FlowEvent::Tick);
         }
-        if let Some(window) = self.window.as_ref() {
-            window.request_redraw();
-        }
+        self.refresh();
+        self.write_state();
     }
 
     fn step_flow(&mut self, event: FlowEvent) -> Vec<FlowCmd> {
-        let now = self.flow_now();
-        let cmds = self
-            .warning
-            .as_mut()
-            .map(|flow| flow.step(now, event))
-            .unwrap_or_default();
-        self.warning_phase = self.warning.as_ref().map(LockFlow::phase);
-        self.warning_wait = self.warning.as_ref().and_then(LockFlow::next_wake);
-        cmds
-    }
-
-    fn flow_now(&self) -> Now {
-        Now {
+        let now = Now {
             elapsed: self.sim_now,
             mono: self.epoch_mono + self.sim_now,
             wall: self.epoch_wall + self.sim_now,
-        }
+        };
+        self.flow
+            .as_mut()
+            .map(|flow| flow.step(now, event))
+            .unwrap_or_default()
+    }
+
+    fn raise(&mut self, event: FlowEvent) {
+        let cmds = self.step_flow(event);
+        self.run_flow(cmds);
     }
 
     fn run_flow(&mut self, cmds: Vec<FlowCmd>) {
-        let mut pending_mode = None;
         for cmd in cmds {
             match cmd {
                 FlowCmd::OverlayProgress { frost, wallpaper } => {
-                    self.warning_progress = (frost, wallpaper);
-                    self.warning_visual_key = None;
+                    self.progress = (frost, wallpaper);
                 }
-                FlowCmd::OverlayElements(elements) => {
-                    self.warning_power = elements
-                        .iter()
-                        .any(|e| e.selector == "power" && e.progress > 0.001);
-                    self.warning_elements = elements;
-                    self.warning_visual_key = None;
-                }
-                FlowCmd::ShowPanel(visible) => {
-                    self.warning_panel = visible;
-                    self.warning_visual_key = None;
-                }
+                FlowCmd::OverlayElements(elements) => self.elements = elements,
+                FlowCmd::ShowPanel(visible) => self.outputs.show_panel(visible),
                 FlowCmd::Journal(note) => self.record(format!("flow: {note:?}")),
-                FlowCmd::PhaseChanged { from, to } => {
-                    self.record(format!(
-                        "flow: phase {} -> {}",
-                        Self::phase_label(from),
-                        Self::phase_label(to)
-                    ));
-                }
+                FlowCmd::PhaseChanged { from, to } => self.record(format!(
+                    "flow: phase {} -> {}",
+                    phase_label(from),
+                    phase_label(to)
+                )),
                 FlowCmd::RequestSessionLock => {
                     self.record("flow: committed");
-                    pending_mode = Some(Mode::Lock);
+                    self.step_flow(FlowEvent::LockConfirmed);
+                    self.select_mode(Mode::Lock);
                 }
                 FlowCmd::Exit(outcome) => {
                     self.record(format!("flow: exit {outcome:?}"));
-                    pending_mode = Some(Mode::Login);
+                    self.select_mode(Mode::Login);
                 }
-                FlowCmd::DispatchInput(event) => {
-                    if let Some(scene) = self.scene.as_mut() {
-                        scene.dispatch(event);
-                    }
-                    if let Some(window) = self.window.as_ref() {
-                        window.request_redraw();
-                    }
-                }
+                FlowCmd::DispatchInput(event) => self.outputs.dispatch(event),
                 FlowCmd::StartAuth
                 | FlowCmd::ShowAuthError(_)
                 | FlowCmd::ShowAccountLocked { .. }
@@ -596,31 +472,104 @@ impl Simulator {
                 | FlowCmd::DestroyRevealOverlays => {}
             }
         }
-        if let Some(mode) = pending_mode {
-            let confirmed = if mode == Mode::Lock {
-                self.step_flow(FlowEvent::LockConfirmed)
-            } else {
-                Vec::new()
-            };
-            self.select_mode(mode);
-            self.run_flow(confirmed);
+    }
+
+    fn plug(&mut self) -> Result<(), String> {
+        if !self.outputs.has_spare() {
+            return Err("every output of this preset is connected".into());
+        }
+        self.raise(FlowEvent::OutputAdded);
+        if let Some(connector) = self.outputs.plug() {
+            self.record(format!("output: {connector} connected"));
+        }
+        Ok(())
+    }
+
+    fn unplug(&mut self, connector: Option<&str>) -> Result<(), String> {
+        let index = match connector {
+            Some(connector) => self.connected(connector)?,
+            None => self
+                .outputs
+                .connected()
+                .len()
+                .checked_sub(1)
+                .ok_or("no output is connected")?,
+        };
+        self.raise(FlowEvent::OutputGone);
+        let connector = self.outputs.unplug(index);
+        self.record(format!("output: {connector} gone"));
+        Ok(())
+    }
+
+    fn connected(&self, connector: &str) -> Result<usize, String> {
+        self.outputs
+            .named(connector)
+            .ok_or_else(|| format!("no connected output {connector:?}"))
+    }
+
+    fn pick(&self, pick: &Pick, current: Option<usize>) -> Result<usize, String> {
+        match pick {
+            Pick::Connector(connector) => self.connected(connector),
+            Pick::Next => current
+                .map_or(0, |index| index + 1)
+                .checked_rem(self.outputs.connected().len())
+                .ok_or_else(|| "no output is connected".into()),
         }
     }
 
-    fn select_mode(&mut self, mode: Mode) {
-        if mode == Mode::Warning {
-            self.sim_now = Duration::ZERO;
-            self.last_tick = Instant::now();
+    fn dispatch(&mut self, event: InputEvent) {
+        self.trace.borrow_mut().push(format!("input: {event:?}"));
+        self.wake_at = None;
+        if self.mode == Mode::Warning
+            && !self.paused
+            && !self.drawer_open
+            && self.accept_warning_input
+        {
+            self.raise(FlowEvent::Input(event));
         } else {
-            self.warning = None;
-            self.warning_phase = None;
+            self.outputs.dispatch(event);
         }
-        self.mode = mode;
-        self.record(format!("state: {mode:?}"));
-        self.create_scene();
-        if let Some(window) = self.window.as_ref() {
-            window.request_redraw();
+    }
+
+    fn pointer_moved(&mut self, x: f64, y: f64) {
+        self.pointer = PhysicalPosition::new(x, y);
+        self.wake_at = None;
+        let settled = Instant::now() >= self.warning_input_after;
+        self.accept_warning_input = settled
+            && self.warning_pointer_origin.is_some_and(|origin| {
+                let dx = origin.x - x;
+                let dy = origin.y - y;
+                dx * dx + dy * dy >= 64.0
+            });
+        if settled {
+            self.warning_pointer_origin.get_or_insert(self.pointer);
+        } else {
+            self.warning_pointer_origin = Some(self.pointer);
         }
+        let hit = compose::locate(&self.outputs.specs(), self.stage(), (x, y));
+        let entered = hit.map(|hit| self.outputs.connected()[hit.index].id);
+        let crossed = entered != self.hovered;
+        self.hovered = entered;
+        if let Some(hit) = hit {
+            let (x, y) = hit.scene;
+            if crossed {
+                self.outputs.focus(hit.index);
+                self.raise(FlowEvent::PointerEnter { x, y });
+            } else {
+                self.dispatch(InputEvent::PointerAbsolute { x, y });
+            }
+        }
+        self.accept_warning_input = false;
+    }
+
+    fn canvas_position(&self, position: PhysicalPosition<f64>) -> (f64, f64) {
+        let Some(window) = self.window.as_ref() else {
+            return (position.x, position.y);
+        };
+        let size = window.inner_size();
+        let x = position.x * f64::from(WIDTH) / f64::from(size.width.max(1));
+        let y = position.y * f64::from(HEIGHT) / f64::from(size.height.max(1));
+        (x, y)
     }
 
     fn board_click(&mut self) {
@@ -628,24 +577,26 @@ impl Simulator {
             self.pointer.x.max(0.0) as u32,
             self.pointer.y.max(0.0) as u32,
         );
-        let Some(command) = board::hit(x, y) else {
-            return;
-        };
-        if let Err(error) = self.execute(command.clone()) {
+        if let Some(command) = board::hit(x, y) {
+            self.execute_or_record(command.clone());
+        }
+    }
+
+    fn execute_or_record(&mut self, command: ControlCommand) {
+        if let Err(error) = self.execute(command) {
             self.record(format!("command rejected: {error}"));
         }
     }
 
     fn shortcut(&self, key: &Key) -> Option<ControlCommand> {
         let warning = self.mode == Mode::Warning;
+        let frozen = self.paused && self.timeline_runs();
         match key {
             Key::Named(NamedKey::F1) => Some(ControlCommand::State(Mode::Login)),
             Key::Named(NamedKey::F2) => Some(ControlCommand::State(Mode::Lock)),
             Key::Named(NamedKey::F3) => Some(ControlCommand::State(Mode::Warning)),
-            Key::Named(NamedKey::Space) if warning => Some(ControlCommand::Pause(None)),
-            Key::Named(NamedKey::ArrowRight) if warning && self.paused => {
-                Some(ControlCommand::Advance(1000))
-            }
+            Key::Named(NamedKey::Space) if warning || frozen => Some(ControlCommand::Pause(None)),
+            Key::Named(NamedKey::ArrowRight) if frozen => Some(ControlCommand::Advance(1000)),
             Key::Character(key) if key.eq_ignore_ascii_case("d") => {
                 Some(ControlCommand::Drawer(None))
             }
@@ -656,7 +607,7 @@ impl Simulator {
         }
     }
 
-    fn execute(&mut self, command: ControlCommand) -> Result<Option<std::path::PathBuf>, String> {
+    fn execute(&mut self, command: ControlCommand) -> Result<Option<PathBuf>, String> {
         let mut export = None;
         match command {
             ControlCommand::LockWait => self.select_mode(Mode::Lock),
@@ -680,22 +631,31 @@ impl Simulator {
             }
             ControlCommand::Commit if self.mode == Mode::Warning => {
                 self.record("warning: commit");
-                let cmds = self.step_flow(FlowEvent::CommitRequested);
-                self.run_flow(cmds);
+                self.raise(FlowEvent::CommitRequested);
             }
             ControlCommand::Cancel if self.mode == Mode::Warning => {
                 self.record("warning: cancel");
-                let cmds = self.step_flow(FlowEvent::Input(InputEvent::Key {
+                self.raise(FlowEvent::Input(InputEvent::Key {
                     keysym: 1,
                     utf8: None,
                     pressed: true,
                 }));
-                self.run_flow(cmds);
             }
-            ControlCommand::Hotplug if self.mode == Mode::Warning => {
-                self.record("warning: hotplug");
-                let cmds = self.step_flow(FlowEvent::OutputAdded);
-                self.run_flow(cmds);
+            ControlCommand::Preset(preset) => {
+                self.outputs.load(preset);
+                self.record(format!("outputs: preset {}", preset.name));
+            }
+            ControlCommand::Hotplug => self.plug()?,
+            ControlCommand::Unplug(connector) => self.unplug(connector.as_deref())?,
+            ControlCommand::Focus(pick) => {
+                let index = self.pick(&pick, self.outputs.focused())?;
+                self.outputs.focus(index);
+                self.record(format!("output: focus {}", self.connector(index)));
+            }
+            ControlCommand::Origin(pick) => {
+                let index = self.pick(&pick, self.outputs.origin())?;
+                self.outputs.set_origin(index);
+                self.record(format!("output: origin {}", self.connector(index)));
             }
             ControlCommand::Blur(value) if self.mode == Mode::Warning => {
                 self.blur_enabled = value.unwrap_or(!self.blur_enabled);
@@ -711,12 +671,103 @@ impl Simulator {
             }
             _ => return Err(format!("command is unavailable in {:?} mode", self.mode)),
         }
-        self.update_warning();
-        self.write_state();
-        if let Some(window) = self.window.as_ref() {
-            window.request_redraw();
-        }
+        self.update();
+        self.redraw();
         Ok(export)
+    }
+
+    fn connector(&self, index: usize) -> &'static str {
+        self.outputs.connected()[index].spec.connector
+    }
+
+    fn stage(&self) -> Stage {
+        if self.drawer_open {
+            Stage::BesideBoard
+        } else {
+            Stage::Full
+        }
+    }
+
+    fn render(&mut self) {
+        vigil_ui::advance_timers();
+        self.outputs.render();
+        let wanted = (self.stage(), self.outputs.revision());
+        if self.composed != Some(wanted) {
+            compose::compose(&mut self.canvas, &self.outputs, wanted.0);
+            self.composed = Some(wanted);
+        }
+        let mut canvas = self.canvas.clone();
+        board::draw_hamburger(&mut canvas);
+        if self.drawer_open {
+            let status = board::Status {
+                mode: self.mode,
+                preset: self.outputs.preset(),
+                paused: self.paused,
+                blur: self.blur_enabled,
+            };
+            board::draw(&mut canvas, &status);
+        }
+        let Some(surface) = self.surface.as_mut() else {
+            return;
+        };
+        let size = self.window.as_ref().expect("window").inner_size();
+        surface
+            .resize(
+                NonZeroU32::new(size.width).unwrap(),
+                NonZeroU32::new(size.height).unwrap(),
+            )
+            .expect("resize surface");
+        let mut buffer = surface.buffer_mut().expect("acquire window buffer");
+        for y in 0..size.height {
+            let source_y = y * HEIGHT / size.height;
+            for x in 0..size.width {
+                let source_x = x * WIDTH / size.width;
+                buffer[(y * size.width + x) as usize] =
+                    canvas[(source_y * WIDTH + source_x) as usize];
+            }
+        }
+        buffer.present().expect("present simulated output");
+        for ack in std::mem::take(&mut self.pending_acks) {
+            let result = ack.export.map_or(Ok(()), |path| self.export(&path));
+            let _ = ack.sender.send(result);
+        }
+    }
+
+    fn frame(&self) -> Vec<u32> {
+        let mut frame = blank_canvas();
+        compose::compose(&mut frame, &self.outputs, Stage::Full);
+        frame
+    }
+
+    fn export(&self, path: &Path) -> Result<(), String> {
+        let rgba: Vec<u8> = self
+            .frame()
+            .into_iter()
+            .flat_map(|pixel| {
+                let [blue, green, red, _] = pixel.to_le_bytes();
+                [red, green, blue, 255]
+            })
+            .collect();
+        image::save_buffer_with_format(
+            path,
+            &rgba,
+            WIDTH,
+            HEIGHT,
+            image::ColorType::Rgba8,
+            image::ImageFormat::Png,
+        )
+        .map_err(|error| format!("export {}: {error}", path.display()))
+    }
+
+    fn settle(&mut self) {
+        for _ in 0..200 {
+            vigil_ui::advance_timers();
+            self.outputs.render();
+            if !self.outputs.animating() {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
     }
 }
 
@@ -725,19 +776,18 @@ impl ApplicationHandler<UserCommand> for Simulator {
         if self.window.is_some() {
             return;
         }
-        let title = format!("Vigil Simulation, {:?}, HOST SESSION UNAFFECTED", self.mode);
         let attributes = WindowAttributes::default()
-            .with_title(title)
+            .with_title(self.title())
             .with_resizable(false)
             .with_inner_size(PhysicalSize::new(WIDTH, HEIGHT));
         let window = Arc::new(event_loop.create_window(attributes).expect("create window"));
         let context = Context::new(window.clone()).expect("softbuffer context");
         let surface = Surface::new(&context, window.clone()).expect("softbuffer surface");
-        self.window = Some(window.clone());
+        self.window = Some(window);
         self.context = Some(context);
         self.surface = Some(surface);
-        self.create_scene();
-        window.request_redraw();
+        self.arm_input();
+        self.redraw();
     }
 
     fn window_event(
@@ -751,41 +801,25 @@ impl ApplicationHandler<UserCommand> for Simulator {
             WindowEvent::CloseRequested => event_loop.exit(),
             WindowEvent::RedrawRequested => self.render(),
             WindowEvent::CursorMoved { position, .. } => {
-                let (x, y) = self.pointer_position(position);
-                self.pointer = PhysicalPosition::new(x, y);
-                self.accept_warning_input = Instant::now() >= self.warning_input_after
-                    && self.warning_pointer_origin.is_some_and(|origin| {
-                        let dx = origin.x - x;
-                        let dy = origin.y - y;
-                        dx * dx + dy * dy >= 64.0
-                    });
-                if Instant::now() < self.warning_input_after {
-                    self.warning_pointer_origin = Some(self.pointer);
-                } else {
-                    self.warning_pointer_origin.get_or_insert(self.pointer);
-                }
-                self.dispatch(InputEvent::PointerAbsolute { x, y });
-                self.accept_warning_input = false;
+                let (x, y) = self.canvas_position(position);
+                self.pointer_moved(x, y);
             }
             WindowEvent::MouseInput { state, button, .. } => {
-                if button == MouseButton::Left && state == ElementState::Pressed {
+                let pressed = state == ElementState::Pressed;
+                if button == MouseButton::Left && pressed {
                     let x = self.pointer.x.max(0.0) as u32;
                     let y = self.pointer.y.max(0.0) as u32;
-                    if (!self.drawer_open && x < 56 && y < 56)
-                        || (self.drawer_open && x < board::WIDTH)
-                    {
-                        if !self.drawer_open {
-                            self.drawer_open = true;
-                        } else if x < 56 && y < 56 {
-                            self.drawer_open = false;
-                        } else {
-                            self.board_click();
-                        }
-                        if let Some(window) = self.window.as_ref() {
-                            window.request_redraw();
-                        }
+                    if x < 56 && y < 56 {
+                        self.execute_or_record(ControlCommand::Drawer(None));
                         return;
                     }
+                    if self.drawer_open && x < board::WIDTH {
+                        self.board_click();
+                        return;
+                    }
+                }
+                if pressed && self.hovered.is_none() {
+                    return;
                 }
                 let button = match button {
                     MouseButton::Left => 0x110,
@@ -796,18 +830,13 @@ impl ApplicationHandler<UserCommand> for Simulator {
                     MouseButton::Other(value) => u32::from(value),
                 };
                 self.accept_warning_input = true;
-                self.dispatch(InputEvent::PointerButton {
-                    button,
-                    pressed: state == ElementState::Pressed,
-                });
+                self.dispatch(InputEvent::PointerButton { button, pressed });
                 self.accept_warning_input = false;
             }
             WindowEvent::KeyboardInput { event, .. } => {
                 let pressed = event.state == ElementState::Pressed;
                 if pressed && let Some(command) = self.shortcut(&event.logical_key) {
-                    if let Err(error) = self.execute(command) {
-                        self.record(format!("command rejected: {error}"));
-                    }
+                    self.execute_or_record(command);
                     return;
                 }
                 let (keysym, utf8) = key_event(&event.logical_key);
@@ -824,42 +853,38 @@ impl ApplicationHandler<UserCommand> for Simulator {
     }
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
-        vigil_ui::advance_timers();
-        self.update_warning();
-        if self.mode == Mode::Warning {
-            if !self.paused
-                && let Some(delay) = self.warning_wait
-            {
-                if let Some(window) = self.window.as_ref() {
-                    window.request_redraw();
-                }
-                event_loop.set_control_flow(ControlFlow::WaitUntil(Instant::now() + delay));
-            } else {
-                event_loop.set_control_flow(ControlFlow::Wait);
-            }
+        if self.wake_at.is_some_and(|at| Instant::now() < at) {
             return;
         }
-        if let Some(delay) = vigil_ui::duration_until_next_timer_update() {
-            event_loop.set_control_flow(ControlFlow::WaitUntil(Instant::now() + delay));
-            if let Some(window) = self.window.as_ref() {
-                window.request_redraw();
-            }
-        } else {
-            event_loop.set_control_flow(ControlFlow::Wait);
+        vigil_ui::advance_timers();
+        self.update();
+        let wanted = (self.stage(), self.outputs.revision());
+        if self.outputs.needs_present() || self.composed != Some(wanted) {
+            self.redraw();
         }
+        let flow = self.flow.as_ref().and_then(LockFlow::next_wake);
+        let wait = [
+            flow.filter(|_| !self.paused),
+            self.outputs.animating().then_some(ANIMATION_FRAME),
+            vigil_ui::duration_until_next_timer_update(),
+        ];
+        self.wake_at = wait
+            .into_iter()
+            .flatten()
+            .min()
+            .map(|delay| Instant::now() + delay);
+        event_loop.set_control_flow(
+            self.wake_at
+                .map_or(ControlFlow::Wait, ControlFlow::WaitUntil),
+        );
     }
 
     fn user_event(&mut self, _event_loop: &ActiveEventLoop, event: UserCommand) {
         match control::parse(&event.0).and_then(|command| self.execute(command)) {
-            Ok(export) => {
-                self.pending_acks.push(PendingAck {
-                    sender: event.1,
-                    export,
-                });
-                if let Some(window) = self.window.as_ref() {
-                    window.request_redraw();
-                }
-            }
+            Ok(export) => self.pending_acks.push(PendingAck {
+                sender: event.1,
+                export,
+            }),
             Err(error) => {
                 self.record(format!("command rejected: {error}"));
                 let _ = event.1.send(Err(error));
@@ -868,10 +893,7 @@ impl ApplicationHandler<UserCommand> for Simulator {
     }
 }
 
-fn start_control_socket(
-    path: std::path::PathBuf,
-    proxy: winit::event_loop::EventLoopProxy<UserCommand>,
-) {
+fn start_control_socket(path: PathBuf, proxy: winit::event_loop::EventLoopProxy<UserCommand>) {
     if let Ok(metadata) = fs::symlink_metadata(&path) {
         if !metadata.file_type().is_socket() {
             usage(&format!("control path is not a socket: {}", path.display()));
@@ -957,45 +979,37 @@ struct ScenarioResult {
     frost: f32,
     wallpaper: f32,
     panel_visible: bool,
+    outputs: Vec<OutputState>,
     frame_hash: String,
     trace: Vec<String>,
 }
 
-fn frame_hash(bytes: &[u8]) -> String {
+fn frame_hash(frame: &[u32]) -> String {
     let mut hash = 0xcbf29ce484222325_u64;
-    for byte in bytes {
-        hash ^= u64::from(*byte);
+    for byte in frame.iter().flat_map(|pixel| pixel.to_le_bytes()) {
+        hash ^= u64::from(byte);
         hash = hash.wrapping_mul(0x100000001b3);
     }
     format!("{hash:016x}")
 }
 
-fn run_scenario(platform: VigilPlatform, path: &std::path::Path) -> Result<(), String> {
-    let source = fs::read_to_string(path)
-        .map_err(|error| format!("read scenario {}: {error}", path.display()))?;
-    let fixture: ScenarioFixture = toml::from_str(&source)
-        .map_err(|error| format!("parse scenario {}: {error}", path.display()))?;
+fn play_scenario(platform: VigilPlatform, source: &str) -> Result<ScenarioResult, String> {
+    let fixture: ScenarioFixture =
+        toml::from_str(source).map_err(|error| format!("parse scenario: {error}"))?;
     let mode = Mode::parse(&fixture.mode)
         .ok_or_else(|| format!("scenario has unknown mode {:?}", fixture.mode))?;
-    let mut simulator = Simulator::new(
-        mode,
-        platform,
-        true,
-        Duration::from_millis(fixture.at_ms),
-        None,
-        None,
-    );
-    simulator.create_scene();
-    simulator.update_warning();
-    render_scenario_frame(&mut simulator)?;
+    let at = Duration::from_millis(fixture.at_ms);
+    let mut simulator = Simulator::new(mode, platform, true, at, None, None);
+    simulator.update();
+    simulator.settle();
     for command in &fixture.commands {
-        let _ = control::parse(command)
+        control::parse(command)
             .and_then(|command| simulator.execute(command))
             .map_err(|error| format!("scenario command {command:?}: {error}"))?;
-        render_scenario_frame(&mut simulator)?;
+        simulator.settle();
     }
     let mode = format!("{:?}", simulator.mode);
-    let phase = simulator.warning_phase.map(Simulator::phase_label);
+    let phase = simulator.warning_phase();
     if let Some(expected) = fixture.expect_mode.as_deref()
         && !mode.eq_ignore_ascii_case(expected)
     {
@@ -1006,13 +1020,10 @@ fn run_scenario(platform: VigilPlatform, path: &std::path::Path) -> Result<(), S
     {
         return Err(format!("expected phase {expected:?}, got {phase:?}"));
     }
+    let (frost, wallpaper) = simulator.progress;
     for (label, expected, actual) in [
-        ("frost", fixture.expect_frost, simulator.warning_progress.0),
-        (
-            "wallpaper",
-            fixture.expect_wallpaper,
-            simulator.warning_progress.1,
-        ),
+        ("frost", fixture.expect_frost, frost),
+        ("wallpaper", fixture.expect_wallpaper, wallpaper),
     ] {
         if let Some(expected) = expected
             && (expected - actual).abs() > 0.001
@@ -1020,36 +1031,28 @@ fn run_scenario(platform: VigilPlatform, path: &std::path::Path) -> Result<(), S
             return Err(format!("expected {label} {expected:.3}, got {actual:.3}"));
         }
     }
-    let result = ScenarioResult {
+    Ok(ScenarioResult {
         mode,
         warning_phase: phase,
-        frost: simulator.warning_progress.0,
-        wallpaper: simulator.warning_progress.1,
-        panel_visible: simulator.warning_panel,
+        frost,
+        wallpaper,
+        panel_visible: simulator.outputs.panel_visible(),
         time_ms: simulator.sim_now.as_millis(),
-        frame_hash: frame_hash(&simulator.pixels),
+        outputs: simulator.outputs.states(),
+        frame_hash: frame_hash(&simulator.frame()),
         trace: simulator.trace.borrow().clone(),
-    };
+    })
+}
+
+fn run_scenario(platform: VigilPlatform, path: &Path) -> Result<(), String> {
+    let source = fs::read_to_string(path)
+        .map_err(|error| format!("read scenario {}: {error}", path.display()))?;
+    let result =
+        play_scenario(platform, &source).map_err(|error| format!("{}: {error}", path.display()))?;
     vigil_log::out!(
         "{}",
         serde_json::to_string_pretty(&result).map_err(|error| error.to_string())?
     );
-    Ok(())
-}
-
-fn render_scenario_frame(simulator: &mut Simulator) -> Result<(), String> {
-    let scene = simulator
-        .scene
-        .as_mut()
-        .ok_or_else(|| "scenario has no scene".to_owned())?;
-    vigil_ui::advance_timers();
-    scene.render_if_needed(FrameTarget {
-        buffer: &mut simulator.pixels,
-        width: WIDTH,
-        height: HEIGHT,
-        stride: (WIDTH * 4) as usize,
-        damage: None,
-    });
     Ok(())
 }
 

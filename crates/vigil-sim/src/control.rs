@@ -1,6 +1,22 @@
 use std::path::PathBuf;
 
 use crate::Mode;
+use crate::outputs::Preset;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Pick {
+    Next,
+    Connector(String),
+}
+
+impl Pick {
+    fn parse(word: &str) -> Self {
+        match word {
+            "next" => Self::Next,
+            connector => Self::Connector(connector.to_owned()),
+        }
+    }
+}
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum ControlCommand {
@@ -11,7 +27,11 @@ pub enum ControlCommand {
     Advance(u64),
     Commit,
     Cancel,
+    Preset(&'static Preset),
     Hotplug,
+    Unplug(Option<String>),
+    Focus(Pick),
+    Origin(Pick),
     Blur(Option<bool>),
     Drawer(Option<bool>),
     Export(PathBuf),
@@ -34,7 +54,14 @@ pub fn parse(command: &str) -> Result<ControlCommand, String> {
             .map_err(|_| format!("invalid millisecond value {ms:?}")),
         ["commit"] => Ok(ControlCommand::Commit),
         ["cancel"] => Ok(ControlCommand::Cancel),
+        ["preset", name] => Preset::named(name)
+            .map(ControlCommand::Preset)
+            .ok_or_else(|| format!("unknown preset {name:?}")),
         ["hotplug"] => Ok(ControlCommand::Hotplug),
+        ["unplug"] => Ok(ControlCommand::Unplug(None)),
+        ["unplug", connector] => Ok(ControlCommand::Unplug(Some((*connector).to_owned()))),
+        ["focus", output] => Ok(ControlCommand::Focus(Pick::parse(output))),
+        ["origin", output] => Ok(ControlCommand::Origin(Pick::parse(output))),
         ["blur", "on"] => Ok(ControlCommand::Blur(Some(true))),
         ["blur", "off"] => Ok(ControlCommand::Blur(Some(false))),
         ["blur", "toggle"] => Ok(ControlCommand::Blur(None)),

@@ -1,7 +1,8 @@
 use vigil_core::Rect;
 
-use crate::control::ControlCommand;
+use crate::control::{ControlCommand, Pick};
 use crate::draw::{GLYPH, draw_text, fill_rect};
+use crate::outputs::{PRESETS, Preset};
 use crate::{HEIGHT, Mode};
 
 pub const WIDTH: u32 = 420;
@@ -17,6 +18,7 @@ const PADDING: u32 = 12;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Section {
     State,
+    Preset,
     Controls,
 }
 
@@ -24,6 +26,7 @@ impl Section {
     const fn title(self) -> &'static str {
         match self {
             Self::State => "STATE",
+            Self::Preset => "PRESET",
             Self::Controls => "CONTROLS",
         }
     }
@@ -33,6 +36,19 @@ pub struct Item {
     pub section: Section,
     pub label: &'static str,
     pub command: ControlCommand,
+}
+
+const fn preset(index: usize) -> Item {
+    let preset = &PRESETS[index];
+    item(
+        Section::Preset,
+        preset.label,
+        ControlCommand::Preset(preset),
+    )
+}
+
+const fn control(label: &'static str, command: ControlCommand) -> Item {
+    item(Section::Controls, label, command)
 }
 
 const fn item(section: Section, label: &'static str, command: ControlCommand) -> Item {
@@ -51,29 +67,26 @@ pub static ITEMS: &[Item] = &[
         "IDLE WARNING",
         ControlCommand::State(Mode::Warning),
     ),
-    item(
-        Section::Controls,
-        "RESTART TIMELINE",
-        ControlCommand::Restart,
-    ),
-    item(
-        Section::Controls,
-        "PAUSE / RESUME",
-        ControlCommand::Pause(None),
-    ),
-    item(
-        Section::Controls,
-        "+ 1 SECOND",
-        ControlCommand::Advance(1000),
-    ),
-    item(Section::Controls, "COMMIT NOW", ControlCommand::Commit),
-    item(Section::Controls, "CANCEL INPUT", ControlCommand::Cancel),
-    item(Section::Controls, "HOTPLUG", ControlCommand::Hotplug),
-    item(Section::Controls, "TOGGLE BLUR", ControlCommand::Blur(None)),
+    preset(0),
+    preset(1),
+    preset(2),
+    preset(3),
+    preset(4),
+    control("RESTART TIMELINE", ControlCommand::Restart),
+    control("PAUSE / RESUME", ControlCommand::Pause(None)),
+    control("+ 1 SECOND", ControlCommand::Advance(1000)),
+    control("COMMIT NOW", ControlCommand::Commit),
+    control("CANCEL INPUT", ControlCommand::Cancel),
+    control("TOGGLE BLUR", ControlCommand::Blur(None)),
+    control("PLUG OUTPUT", ControlCommand::Hotplug),
+    control("UNPLUG OUTPUT", ControlCommand::Unplug(None)),
+    control("NEXT FOCUS", ControlCommand::Focus(Pick::Next)),
+    control("NEXT ORIGIN", ControlCommand::Origin(Pick::Next)),
 ];
 
 pub struct Status {
     pub mode: Mode,
+    pub preset: &'static Preset,
     pub paused: bool,
     pub blur: bool,
 }
@@ -82,6 +95,7 @@ impl Status {
     fn holds(&self, command: &ControlCommand) -> bool {
         match command {
             ControlCommand::State(mode) => *mode == self.mode,
+            ControlCommand::Preset(preset) => preset.name == self.preset.name,
             ControlCommand::Pause(None) => self.paused,
             ControlCommand::Blur(None) => self.blur,
             _ => false,
@@ -174,6 +188,7 @@ mod tests {
     fn every_button_is_drawn_on_the_board_where_a_click_runs_its_command() {
         let status = Status {
             mode: Mode::Login,
+            preset: &PRESETS[0],
             paused: false,
             blur: false,
         };
