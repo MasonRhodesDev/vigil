@@ -5,10 +5,14 @@ root=$(CDPATH='' cd -- "$(dirname -- "$0")/.." && pwd)
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 
-play() {
-    cargo run --quiet --manifest-path "$root/Cargo.toml" -p vigil-sim -- \
-        scenario "$root/tests/fixtures/sim/$1.toml"
-}
+cargo build --quiet --manifest-path "$root/Cargo.toml" -p vigil-sim
+
+for path in "$root"/tests/fixtures/sim/*.toml; do
+    printf '%s\0%s\0' "$path" first "$path" second
+done | xargs -0 -n 2 -P 4 sh -euc '
+    cargo run --quiet --manifest-path "$0/Cargo.toml" -p vigil-sim -- \
+        scenario "$2" >"$1/$(basename "$2" .toml).$3.json"
+' "$root" "$work"
 
 expect() {
     if ! jq -e "$2" "$work/$1.first.json" >/dev/null; then
@@ -20,8 +24,6 @@ expect() {
 
 for path in "$root"/tests/fixtures/sim/*.toml; do
     fixture=$(basename "$path" .toml)
-    play "$fixture" >"$work/$fixture.first.json"
-    play "$fixture" >"$work/$fixture.second.json"
     cmp "$work/$fixture.first.json" "$work/$fixture.second.json"
     expect "$fixture" '.frame_hash | length == 16'
     expect "$fixture" '[.outputs[] | select(.focused)] | length == 1'
