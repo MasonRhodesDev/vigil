@@ -10,6 +10,7 @@ use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use backdrop::{Backdrops, Blend};
 use control::ControlCommand;
 use serde::Deserialize;
 use softbuffer::{Context, Surface};
@@ -24,6 +25,7 @@ use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
 use winit::keyboard::{Key, NamedKey};
 use winit::window::{Window, WindowAttributes, WindowId};
 
+mod backdrop;
 mod board;
 mod control;
 mod draw;
@@ -165,9 +167,7 @@ struct Simulator {
     warning: Option<LockFlow>,
     paused: bool,
     blur_enabled: bool,
-    desktop_sharp: Arc<Vec<u8>>,
-    desktop_blurred: Arc<Vec<u8>>,
-    lock_wallpaper: Arc<Vec<u8>>,
+    backdrops: Backdrops,
     warning_wait: Option<Duration>,
     epoch_mono: Instant,
     epoch_wall: std::time::SystemTime,
@@ -203,9 +203,6 @@ impl Simulator {
         state_file: Option<std::path::PathBuf>,
         config: Option<vigil_config::Lock>,
     ) -> Self {
-        let desktop_sharp = Arc::new(fake_desktop());
-        let desktop_blurred = Arc::new(blur_rgba(&desktop_sharp, WIDTH, HEIGHT));
-        let lock_wallpaper = Arc::new(fake_lock_wallpaper());
         Self {
             mode,
             platform,
@@ -223,9 +220,7 @@ impl Simulator {
             warning: None,
             paused,
             blur_enabled: true,
-            desktop_sharp,
-            desktop_blurred,
-            lock_wallpaper,
+            backdrops: Backdrops::default(),
             warning_wait: None,
             epoch_mono: Instant::now(),
             epoch_wall: std::time::SystemTime::now(),
@@ -311,7 +306,8 @@ impl Simulator {
                 scene.show_prompt("Password:", true);
             }
             Mode::Lock => {
-                scene.set_background((*self.lock_wallpaper).clone(), WIDTH, HEIGHT);
+                let wallpaper = self.backdrops.frame((WIDTH, HEIGHT), Blend::LOCKED);
+                scene.set_background_pixels(wallpaper, WIDTH, HEIGHT);
                 scene.set_panel_visible(true);
                 scene.set_power_visible(false);
                 scene.set_users(&["alice".into()]);
@@ -320,7 +316,8 @@ impl Simulator {
                 scene.set_status_banner("SIMULATED LOCK, host session unaffected");
             }
             Mode::Warning => {
-                scene.set_background((*self.desktop_sharp).clone(), WIDTH, HEIGHT);
+                let desktop = self.backdrops.frame((WIDTH, HEIGHT), Blend::new(0.0, 0.0));
+                scene.set_background_pixels(desktop, WIDTH, HEIGHT);
                 scene.set_panel_visible(false);
                 scene.set_power_visible(false);
                 scene.set_users(&[]);
@@ -504,14 +501,11 @@ impl Simulator {
         if let Some(scene) = self.scene.as_mut() {
             scene.set_panel_visible(panel);
             scene.set_power_visible(power);
-            let frame = blend_warning_frame(
-                &self.desktop_sharp,
-                &self.desktop_blurred,
-                &self.lock_wallpaper,
-                if self.blur_enabled { frost } else { 0.0 },
-                wallpaper,
-            );
-            scene.set_background(frame, WIDTH, HEIGHT);
+            let blur = if self.blur_enabled { frost } else { 0.0 };
+            let frame = self
+                .backdrops
+                .frame((WIDTH, HEIGHT), Blend::new(blur, wallpaper));
+            scene.set_background_pixels(frame, WIDTH, HEIGHT);
             scene.set_warning_progress(0.0, 0.0);
             for element in &elements {
                 scene.set_warning_element(&element.selector, element.progress);
@@ -916,86 +910,6 @@ fn start_control_socket(
     });
 }
 
-fn fake_desktop() -> Vec<u8> {
-    let mut rgba = vec![0_u8; (WIDTH * HEIGHT * 4) as usize];
-    for y in 0..HEIGHT {
-        for x in 0..WIDTH {
-            let i = ((y * WIDTH + x) * 4) as usize;
-            rgba[i] = (38 + x * 34 / WIDTH) as u8;
-            rgba[i + 1] = (52 + y * 42 / HEIGHT) as u8;
-            rgba[i + 2] = (76 + (x + y) * 44 / (WIDTH + HEIGHT)) as u8;
-            rgba[i + 3] = 255;
-        }
-    }
-    for (x, y, w, h, c) in [
-        (0, 0, WIDTH, 32, [24, 27, 36, 255]),
-        (90, 105, 720, 470, [238, 235, 226, 255]),
-        (850, 150, 330, 390, [35, 39, 52, 255]),
-        (120, 140, 660, 44, [66, 91, 135, 255]),
-    ] {
-        for row in y..y + h {
-            for col in x..x + w {
-                let i = ((row * WIDTH + col) * 4) as usize;
-                rgba[i..i + 4].copy_from_slice(&c);
-            }
-        }
-    }
-    rgba
-}
-
-fn blur_rgba(rgba: &[u8], width: u32, height: u32) -> Vec<u8> {
-    let image = image::RgbaImage::from_raw(width, height, rgba.to_vec())
-        .expect("simulator desktop dimensions");
-    let small = image::imageops::resize(
-        &image,
-        (width / 16).max(1),
-        (height / 16).max(1),
-        image::imageops::FilterType::Triangle,
-    );
-    image::imageops::resize(
-        &small,
-        width,
-        height,
-        image::imageops::FilterType::CatmullRom,
-    )
-    .into_raw()
-}
-
-fn fake_lock_wallpaper() -> Vec<u8> {
-    let mut rgba = vec![0_u8; (WIDTH * HEIGHT * 4) as usize];
-    for y in 0..HEIGHT {
-        for x in 0..WIDTH {
-            let i = ((y * WIDTH + x) * 4) as usize;
-            let glow = ((x as f32 / WIDTH as f32 * std::f32::consts::PI).sin() * 30.0) as u8;
-            rgba[i] = 18 + glow / 3;
-            rgba[i + 1] = 28 + glow / 2;
-            rgba[i + 2] = 44 + glow;
-            rgba[i + 3] = 255;
-        }
-    }
-    rgba
-}
-
-fn blend_warning_frame(
-    sharp: &[u8],
-    blurred: &[u8],
-    wallpaper: &[u8],
-    frost: f32,
-    wallpaper_alpha: f32,
-) -> Vec<u8> {
-    sharp
-        .iter()
-        .zip(blurred)
-        .zip(wallpaper)
-        .map(|((&sharp, &blurred), &wallpaper)| {
-            let frosted = sharp as f32 + (blurred as f32 - sharp as f32) * frost;
-            (frosted + (wallpaper as f32 - frosted) * wallpaper_alpha)
-                .round()
-                .clamp(0.0, 255.0) as u8
-        })
-        .collect()
-}
-
 fn key_event(key: &Key) -> (u32, Option<KeyText>) {
     match key {
         Key::Character(text) => {
@@ -1169,28 +1083,4 @@ fn main() {
         preview,
     );
     event_loop.run_app(&mut simulator).expect("run simulator");
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn warning_blend_has_exact_endpoints() {
-        let sharp = [0, 10, 20, 255];
-        let blurred = [100, 110, 120, 255];
-        let wallpaper = [200, 210, 220, 255];
-        assert_eq!(
-            blend_warning_frame(&sharp, &blurred, &wallpaper, 0.0, 0.0),
-            sharp
-        );
-        assert_eq!(
-            blend_warning_frame(&sharp, &blurred, &wallpaper, 1.0, 0.0),
-            blurred
-        );
-        assert_eq!(
-            blend_warning_frame(&sharp, &blurred, &wallpaper, 1.0, 1.0),
-            wallpaper
-        );
-    }
 }
