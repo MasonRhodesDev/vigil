@@ -51,6 +51,174 @@ fn with_panel(simulator: &Simulator) -> Vec<&'static str> {
         .collect()
 }
 
+fn between(progress: f32) -> bool {
+    progress > 0.0 && progress < 1.0
+}
+
+#[test]
+fn every_moment_takes_a_plug_and_an_unplug_as_the_locker_does() {
+    let platform = VigilPlatform::install().unwrap();
+    let mut simulator = open(&platform, None);
+    let before = ["DP-1", "DP-2"];
+    let joined = ["DP-1", "DP-2", "HDMI-A-1"];
+    for (moment, cancels) in [
+        ("frost", true),
+        ("hold", true),
+        ("wallpaper", true),
+        ("committing", false),
+        ("locked", false),
+    ] {
+        for (change, after) in [("hotplug", &joined[..]), ("unplug", &before[..1])] {
+            let at = format!("{change} at {moment}");
+            run(&mut simulator, &["preset dual-landscape"]);
+            run(&mut simulator, &[&format!("goto {moment}")]);
+            let (frost, wallpaper) = simulator.progress;
+            let (mode, phase, shape) = match moment {
+                "frost" => (
+                    "Warning",
+                    Some("prelock"),
+                    between(frost) && wallpaper == 0.0,
+                ),
+                "hold" => ("Warning", Some("prelock"), frost == 1.0 && wallpaper == 0.0),
+                "wallpaper" => (
+                    "Warning",
+                    Some("prelock"),
+                    frost == 1.0 && between(wallpaper),
+                ),
+                "committing" => ("Warning", Some("committing"), wallpaper == 1.0),
+                _ => ("Lock", None, wallpaper == 1.0),
+            };
+            assert_eq!(format!("{:?}", simulator.mode), mode, "{at}");
+            assert_eq!(simulator.warning_phase().as_deref(), phase, "{at}");
+            assert!(shape, "{at} starts from {frost} and {wallpaper}");
+            assert_eq!(connectors(&simulator), before, "{at}");
+
+            run(&mut simulator, &[change]);
+            assert_eq!(connectors(&simulator), after, "{at}");
+            assert_eq!(simulator.mode == Mode::Login, cancels, "{at}");
+            if moment == "committing" {
+                assert_eq!(simulator.warning_phase(), phase.map(str::to_owned), "{at}");
+                assert!(
+                    with_panel(&simulator).is_empty(),
+                    "{at} showed the card early"
+                );
+                run(&mut simulator, &["commit"]);
+            }
+            if !cancels {
+                assert_eq!(simulator.mode, Mode::Lock, "{at}");
+                assert_eq!(simulator.warning_phase(), None, "{at}");
+            }
+            assert_eq!(with_panel(&simulator), ["DP-1"], "{at}");
+        }
+    }
+}
+
+#[test]
+fn a_held_lock_is_granted_by_resume_advance_and_commit_alone() {
+    let platform = VigilPlatform::install().unwrap();
+    let mut simulator = open(&platform, None);
+    for (command, granted) in [
+        ("pause", false),
+        ("cancel", false),
+        ("focus next", false),
+        ("resume", true),
+        ("advance 1", true),
+        ("commit", true),
+    ] {
+        run(&mut simulator, &["goto committing", command]);
+        assert_eq!(simulator.mode == Mode::Lock, granted, "{command}");
+    }
+}
+
+#[test]
+fn a_warning_ends_in_the_same_picture_as_the_state_it_leads_to() {
+    let platform = VigilPlatform::install().unwrap();
+    for (warned, direct) in [
+        (&["goto hold", "cancel"][..], &["state login"][..]),
+        (
+            &[
+                "preset dual-landscape",
+                "goto wallpaper",
+                "commit",
+                "advance 1000",
+            ],
+            &["preset dual-landscape", "state lock"],
+        ),
+        (
+            &[
+                "preset portrait-landscape",
+                "goto committing",
+                "hotplug",
+                "commit",
+                "advance 1000",
+            ],
+            &["preset portrait-landscape", "hotplug", "state lock"],
+        ),
+    ] {
+        let handed_over = picture(&mut open(&platform, None), warned);
+        let expected = picture(&mut open(&platform, None), direct);
+        assert!(
+            handed_over == expected,
+            "{warned:?} differs from {direct:?}"
+        );
+    }
+}
+
+#[test]
+fn the_card_fades_in_after_the_lock_and_then_nothing_draws() {
+    let platform = VigilPlatform::install().unwrap();
+    let mut simulator = open(&platform, None);
+    let entering = picture(&mut simulator, &["goto locked"]);
+    assert!(
+        simulator.elements.iter().all(|e| between(e.progress)),
+        "{:?}",
+        simulator.elements
+    );
+    assert!(simulator.timeline_runs());
+    let locked = picture(&mut simulator, &["advance 1000"]);
+    assert!(entering != locked, "the card was already up");
+    assert!(!simulator.timeline_runs(), "the lock never settles");
+    let drawn = simulator.outputs.revision();
+    for _ in 0..3 {
+        simulator.update();
+        assert!(!simulator.outputs.needs_present(), "a settled lock draws");
+    }
+    assert_eq!(simulator.outputs.revision(), drawn);
+}
+
+#[test]
+fn unplugging_the_last_output_is_survivable_in_every_state() {
+    let platform = VigilPlatform::install().unwrap();
+    let mut simulator = open(&platform, None);
+    for (state, after) in [
+        ("state login", Mode::Login),
+        ("state lock", Mode::Lock),
+        ("goto frost", Mode::Login),
+        ("goto hold", Mode::Login),
+        ("goto wallpaper", Mode::Login),
+        ("goto committing", Mode::Lock),
+        ("goto locked", Mode::Lock),
+    ] {
+        run(
+            &mut simulator,
+            &["preset laptop-only", state, "unplug eDP-1"],
+        );
+        assert!(connectors(&simulator).is_empty(), "{state}");
+        for command in ["unplug", "unplug eDP-1", "focus next", "origin next"] {
+            assert!(refuses(&mut simulator, command), "{state}: {command}");
+        }
+        let empty = picture(&mut simulator, &[]);
+        assert!(empty.iter().any(|pixel| *pixel != empty[0]), "{state}");
+        if simulator.mode == Mode::Warning {
+            run(&mut simulator, &["commit"]);
+        }
+        run(&mut simulator, &["hotplug"]);
+        assert_eq!(simulator.mode, after, "{state}");
+        assert_eq!(with_panel(&simulator), ["eDP-1"], "{state}");
+        assert!(picture(&mut simulator, &[]) != empty, "{state}");
+    }
+}
+
 #[test]
 fn focus_and_origin_follow_the_locker_rules() {
     let platform = VigilPlatform::install().unwrap();
@@ -164,6 +332,18 @@ fn every_preset_connects_monitors_of_their_own_size_scale_and_rotation() {
         assert_eq!(connectors(&simulator).len(), expected.len() + 1, "{preset}");
         assert!(refuses(&mut simulator, "hotplug"), "{preset}");
     }
+}
+
+#[test]
+fn a_preset_change_keeps_the_moment_on_every_new_output() {
+    let platform = VigilPlatform::install().unwrap();
+    let mut simulator = open(&platform, None);
+    run(&mut simulator, &["goto hold", "preset dual-landscape"]);
+    assert_eq!(simulator.warning_phase().as_deref(), Some("prelock"));
+    let later = picture(&mut simulator, &[]);
+    let mut other = open(&platform, None);
+    let first = picture(&mut other, &["preset dual-landscape", "goto hold"]);
+    assert!(later == first, "the new outputs do not show the warning");
 }
 
 fn alone(panel: (u32, u32), transform: u8) -> &'static Preset {
@@ -307,6 +487,76 @@ fn the_pointer_focuses_the_monitor_under_it_and_moves_in_its_pixels() {
 }
 
 #[test]
+fn crossing_to_another_monitor_is_not_activity_but_moving_on_it_is() {
+    let platform = VigilPlatform::install().unwrap();
+    let mut simulator = open(&platform, None);
+    run(
+        &mut simulator,
+        &["preset dual-landscape", "goto hold", "resume"],
+    );
+    simulator.warning_input_after = Instant::now();
+    let areas = compose::arrange(&simulator.outputs.specs(), Stage::Full);
+    let center = |at: usize| {
+        let area = areas[at];
+        (
+            f64::from(area.x + area.w / 2),
+            f64::from(area.y + area.h / 2),
+        )
+    };
+    for at in [0, 1, 0, 1] {
+        let (x, y) = center(at);
+        simulator.pointer_moved(x, y);
+        assert_eq!(simulator.outputs.focused(), Some(at));
+        assert_eq!(simulator.mode, Mode::Warning, "crossing cancelled it");
+    }
+    let (x, y) = center(1);
+    simulator.pointer_moved(x + 20.0, y);
+    assert_eq!(simulator.mode, Mode::Login);
+}
+
+#[test]
+fn moments_sit_inside_the_phases_of_the_configured_policy() {
+    let platform = VigilPlatform::install().unwrap();
+    let config = |duration_ms, frost_in_ms, wallpaper_in_ms| {
+        let mut lock = vigil_config::Lock::default();
+        lock.warning.duration_ms = duration_ms;
+        lock.warning.frost_in_ms = frost_in_ms;
+        lock.warning.wallpaper_in_ms = wallpaper_in_ms;
+        lock
+    };
+    for (lock, missing) in [
+        (config(0, 1_500, 1_500), &[][..]),
+        (config(60_000, 9_000, 20_000), &[]),
+        (config(3_000, 2_000, 1_500), &["hold"]),
+        (config(3_000, 0, 1_000), &["frost"]),
+        (config(1_000, 500, 4_000), &["hold"]),
+    ] {
+        let mut simulator = open(&platform, Some(lock.clone()));
+        for moment in Moment::ALL {
+            let command = format!("goto {}", moment.name());
+            let at = format!("{command} with {:?}", lock.warning);
+            if missing.contains(&moment.name()) {
+                assert!(refuses(&mut simulator, &command), "{at}");
+                continue;
+            }
+            run(&mut simulator, &[&command]);
+            let (frost, wallpaper) = simulator.progress;
+            let reached = match moment {
+                Moment::Frost => between(frost),
+                Moment::Hold => frost == 1.0 && wallpaper == 0.0,
+                Moment::Wallpaper => between(wallpaper),
+                Moment::Committing => simulator.warning_phase().as_deref() == Some("committing"),
+                Moment::Locked => simulator.mode == Mode::Lock && simulator.timeline_runs(),
+            };
+            assert!(reached, "{at}: frost {frost}, wallpaper {wallpaper}");
+            assert!(simulator.paused, "{at}");
+        }
+    }
+    let mut simulator = open(&platform, Some(config(3_000, 1_000, 0)));
+    assert!(refuses(&mut simulator, "goto wallpaper"));
+}
+
+#[test]
 fn a_click_on_the_board_runs_the_button_under_it() {
     let platform = VigilPlatform::install().unwrap();
     let mut simulator = open(&platform, None);
@@ -329,4 +579,8 @@ fn a_click_on_the_board_runs_the_button_under_it() {
     assert_eq!(connectors(&simulator), ["eDP-1", "DP-1"]);
     click(&mut simulator, "NEXT FOCUS");
     assert_eq!(with_panel(&simulator), ["DP-1"]);
+    click(&mut simulator, "COMMITTING");
+    assert_eq!(simulator.warning_phase().as_deref(), Some("committing"));
+    click(&mut simulator, "PAUSE / RESUME");
+    assert_eq!(simulator.mode, Mode::Lock);
 }

@@ -13,7 +13,7 @@ use std::time::{Duration, Instant};
 
 use backdrop::{Backdrops, Blend};
 use compose::Stage;
-use control::{ControlCommand, Pick};
+use control::{ControlCommand, Moment, Pick};
 use outputs::{OutputState, Outputs};
 use scene::Look;
 use serde::Deserialize;
@@ -173,6 +173,7 @@ struct Simulator {
     outputs: Outputs,
     backdrops: Backdrops,
     flow: Option<LockFlow>,
+    hold_lock: bool,
     progress: (f32, f32),
     elements: Vec<ElementSample>,
     paused: bool,
@@ -245,6 +246,7 @@ impl Simulator {
             outputs,
             backdrops: Backdrops::default(),
             flow: None,
+            hold_lock: false,
             progress: (0.0, 0.0),
             elements: Vec::new(),
             paused,
@@ -337,6 +339,7 @@ impl Simulator {
 
     fn enter_mode(&mut self) {
         self.flow = None;
+        self.hold_lock = false;
         self.progress = (0.0, 0.0);
         self.elements.clear();
         self.outputs.rebuild();
@@ -453,8 +456,9 @@ impl Simulator {
                 )),
                 FlowCmd::RequestSessionLock => {
                     self.record("flow: committed");
-                    self.step_flow(FlowEvent::LockConfirmed);
-                    self.select_mode(Mode::Lock);
+                    if !self.hold_lock {
+                        self.confirm_lock();
+                    }
                 }
                 FlowCmd::Exit(outcome) => {
                     self.record(format!("flow: exit {outcome:?}"));
@@ -472,6 +476,34 @@ impl Simulator {
                 | FlowCmd::DestroyRevealOverlays => {}
             }
         }
+    }
+
+    fn confirm_lock(&mut self) {
+        self.hold_lock = false;
+        let confirmed = self.step_flow(FlowEvent::LockConfirmed);
+        self.mode = Mode::Lock;
+        self.record("state: Lock");
+        self.run_flow(confirmed);
+        self.show_mode();
+    }
+
+    fn release_lock(&mut self) {
+        if self.hold_lock {
+            self.confirm_lock();
+        }
+    }
+
+    fn goto(&mut self, moment: Moment) -> Result<(), String> {
+        let stops = moment.stops(&self.policy.warning)?;
+        self.record(format!("warning: goto {}", moment.name()));
+        self.select_mode(Mode::Warning);
+        self.paused = true;
+        self.hold_lock = moment == Moment::Committing;
+        for stop in stops {
+            self.sim_now = stop;
+            self.raise(FlowEvent::Tick);
+        }
+        Ok(())
     }
 
     fn plug(&mut self) -> Result<(), String> {
@@ -624,14 +656,19 @@ impl Simulator {
                 } else {
                     "warning: resume"
                 });
+                if !self.paused {
+                    self.release_lock();
+                }
             }
-            ControlCommand::Advance(ms) if self.mode == Mode::Warning => {
+            ControlCommand::Advance(ms) if self.flow.is_some() => {
                 self.sim_now += Duration::from_millis(ms);
                 self.record(format!("warning: advance {ms}ms"));
+                self.release_lock();
             }
             ControlCommand::Commit if self.mode == Mode::Warning => {
                 self.record("warning: commit");
                 self.raise(FlowEvent::CommitRequested);
+                self.release_lock();
             }
             ControlCommand::Cancel if self.mode == Mode::Warning => {
                 self.record("warning: cancel");
@@ -641,6 +678,7 @@ impl Simulator {
                     pressed: true,
                 }));
             }
+            ControlCommand::Goto(moment) => self.goto(moment)?,
             ControlCommand::Preset(preset) => {
                 self.outputs.load(preset);
                 self.record(format!("outputs: preset {}", preset.name));

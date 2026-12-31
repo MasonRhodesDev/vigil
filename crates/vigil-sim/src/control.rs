@@ -1,7 +1,82 @@
 use std::path::PathBuf;
+use std::time::Duration;
+
+use vigil_config::{LockWarning, WarningAnimation, WarningKeyframe};
 
 use crate::Mode;
 use crate::outputs::Preset;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Moment {
+    Frost,
+    Hold,
+    Wallpaper,
+    Committing,
+    Locked,
+}
+
+impl Moment {
+    pub const ALL: [Self; 5] = [
+        Self::Frost,
+        Self::Hold,
+        Self::Wallpaper,
+        Self::Committing,
+        Self::Locked,
+    ];
+
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Frost => "frost",
+            Self::Hold => "hold",
+            Self::Wallpaper => "wallpaper",
+            Self::Committing => "committing",
+            Self::Locked => "locked",
+        }
+    }
+
+    pub fn stops(self, warning: &LockWarning) -> Result<Vec<Duration>, String> {
+        let wallpaper = warning.duration_ms.saturating_sub(warning.wallpaper_in_ms);
+        let commit = wallpaper + warning.wallpaper_in_ms;
+        let midpoint = |from: u64, to: u64| {
+            if from < to {
+                Ok(vec![Duration::from_millis(from + (to - from) / 2)])
+            } else {
+                Err(format!("this warning policy has no {} phase", self.name()))
+            }
+        };
+        match self {
+            Self::Frost => midpoint(0, warning.frost_in_ms.min(commit)),
+            Self::Hold => midpoint(warning.frost_in_ms, wallpaper),
+            Self::Wallpaper => midpoint(wallpaper, commit),
+            Self::Committing => Ok(vec![Duration::from_millis(commit)]),
+            Self::Locked => {
+                let commit = Duration::from_millis(commit);
+                Ok(vec![commit, commit + entrance(warning) / 2])
+            }
+        }
+    }
+}
+
+fn entrance(warning: &LockWarning) -> Duration {
+    let gui = &warning.gui;
+    gui.element
+        .iter()
+        .map(|element| {
+            let length = element.offset_ms.saturating_add(element.duration_ms);
+            (element.start, element.kind, length)
+        })
+        .chain([(
+            gui.start,
+            gui.kind,
+            gui.offset_ms.saturating_add(gui.duration_ms),
+        )])
+        .filter(|(start, kind, _)| {
+            *start == WarningKeyframe::Locked && *kind != WarningAnimation::None
+        })
+        .map(|(_, _, length)| Duration::from_millis(length))
+        .max()
+        .unwrap_or_default()
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Pick {
@@ -27,6 +102,7 @@ pub enum ControlCommand {
     Advance(u64),
     Commit,
     Cancel,
+    Goto(Moment),
     Preset(&'static Preset),
     Hotplug,
     Unplug(Option<String>),
@@ -54,6 +130,11 @@ pub fn parse(command: &str) -> Result<ControlCommand, String> {
             .map_err(|_| format!("invalid millisecond value {ms:?}")),
         ["commit"] => Ok(ControlCommand::Commit),
         ["cancel"] => Ok(ControlCommand::Cancel),
+        ["goto", name] => Moment::ALL
+            .into_iter()
+            .find(|moment| moment.name() == *name)
+            .map(ControlCommand::Goto)
+            .ok_or_else(|| format!("unknown moment {name:?}")),
         ["preset", name] => Preset::named(name)
             .map(ControlCommand::Preset)
             .ok_or_else(|| format!("unknown preset {name:?}")),

@@ -1,6 +1,6 @@
 use vigil_core::Rect;
 
-use crate::control::{ControlCommand, Pick};
+use crate::control::{ControlCommand, Moment, Pick};
 use crate::draw::{GLYPH, draw_text, fill_rect};
 use crate::outputs::{PRESETS, Preset};
 use crate::{HEIGHT, Mode};
@@ -19,6 +19,7 @@ const PADDING: u32 = 12;
 pub enum Section {
     State,
     Preset,
+    Moment,
     Controls,
 }
 
@@ -27,6 +28,7 @@ impl Section {
         match self {
             Self::State => "STATE",
             Self::Preset => "PRESET",
+            Self::Moment => "JUMP TO",
             Self::Controls => "CONTROLS",
         }
     }
@@ -45,6 +47,10 @@ const fn preset(index: usize) -> Item {
         preset.label,
         ControlCommand::Preset(preset),
     )
+}
+
+const fn moment(label: &'static str, moment: Moment) -> Item {
+    item(Section::Moment, label, ControlCommand::Goto(moment))
 }
 
 const fn control(label: &'static str, command: ControlCommand) -> Item {
@@ -72,6 +78,11 @@ pub static ITEMS: &[Item] = &[
     preset(2),
     preset(3),
     preset(4),
+    moment("FROST", Moment::Frost),
+    moment("HOLD", Moment::Hold),
+    moment("WALLPAPER", Moment::Wallpaper),
+    moment("COMMITTING", Moment::Committing),
+    moment("LOCKED", Moment::Locked),
     control("RESTART TIMELINE", ControlCommand::Restart),
     control("PAUSE / RESUME", ControlCommand::Pause(None)),
     control("+ 1 SECOND", ControlCommand::Advance(1000)),
