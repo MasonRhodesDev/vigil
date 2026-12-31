@@ -149,8 +149,25 @@ reports as a helper fault. The allowlist and how it was derived are in
 For safe UI development inside a running session, use `vigil-sim login`,
 `vigil-sim lock`, or `vigil-sim warning`. The simulator has no PAM, logind,
 greetd, DRM, power, or session-lock dependencies; its hamburger drawer selects
-states and controls the injected warning clock. Its generated fake desktop is
-blurred only to preview the compositor-owned frost effect.
+states, monitors and moments, and controls the injected warning clock. Its
+generated fake desktop is blurred only to preview the compositor-owned frost
+effect.
+
+The simulator shows several virtual monitors in its one window, so behaviour on
+mixed monitors can be reproduced without locking anything. Each monitor has its
+own size, scale and rotation and is drawn upright and scaled down to fit. With
+more than one monitor, a label under each gives its connector, mode, scale and
+rotation, and marks the one at 0,0 as `ORIGIN` and the one with the panel as
+`FOCUS`. The panel follows the pointer from one monitor to the next, as it does
+in the locker. Pick a preset in the drawer or with `preset NAME`:
+
+| Preset | Connected | Spare |
+| --- | --- | --- |
+| `laptop-only` (default) | 1280x800 | 1920x1080 |
+| `dual-landscape` | two 1920x1080 | 1920x1080 |
+| `portrait-landscape` | 1920x1080 rotated to portrait, 1920x1080 | 1920x1080 |
+| `fractional` | 2560x1600 at scale 1.5, 1920x1080 | 1920x1080 |
+| `hotplug` | 1280x800 | 1920x1080 |
 
 For deterministic visual inspection, freeze a warning keyframe and expose its
 machine-readable state:
@@ -165,24 +182,45 @@ vigil-sim warning --at-ms 3000 \
 Right advances a paused warning by one second, B toggles simulated compositor
 blur, and D opens the state drawer. The state file is rewritten only when its
 contents change, so a frozen simulator has no polling or write loop.
-The newline command socket accepts `state login|lock|warning`, `lock --wait`, `pause`,
-`resume`, `advance MS`, `commit`, `cancel`, `hotplug`, `blur on|off|toggle`,
-`export PATH.png`,
-and `drawer open|close|toggle`; it replies only after the UI thread applies the
-command. `lock --wait` mirrors the production readiness contract and replies
-only after the simulated lock frame is presented. `export PATH.png` responds
-only after the current rendered frame has been written. This is the stable automation interface for screenshots and agent
-driven regression work, independent of the host compositor.
+The state file also has an `outputs` array with the connector, position, panel
+size, scene size, scale and transform of each connected monitor, and whether it
+is the origin, is focused and shows the panel.
+
+The newline command socket accepts these commands and replies only after the UI
+thread applies them:
+
+| Command | Effect |
+| --- | --- |
+| `state login\|lock\|warning` | Show a state from its start |
+| `lock --wait` | Show the lock, and reply only after its frame is presented, as the production readiness contract does |
+| `restart`, `pause`, `pause toggle`, `resume`, `advance MS` | Control the warning clock |
+| `commit`, `cancel` | End the warning in a lock or in the session |
+| `goto frost\|hold\|wallpaper\|committing\|locked` | Restart the warning and pause it halfway through that part. `committing` holds the lock back until `resume`, `advance` or `commit` |
+| `preset NAME` | Replace the monitors and keep the current state |
+| `hotplug` | Connect the next spare monitor |
+| `unplug [CONNECTOR]` | Remove a monitor, by default the one that joined last. It becomes the next spare |
+| `focus CONNECTOR\|next` | Move the panel to a monitor |
+| `origin CONNECTOR\|next` | Shift the layout so that a monitor sits at 0,0, and move the panel there |
+| `blur on\|off\|toggle` | Preview the warning with or without compositor blur |
+| `drawer open\|close\|toggle` | Show or hide the drawer |
+| `export PATH.png` | Write the monitors without the drawer, and reply after the file is written |
+
+A monitor that is plugged or unplugged before the commit cancels the warning.
+After the commit it joins or leaves the lock. This is the stable automation
+interface for screenshots and agent driven regression work, independent of the
+host compositor.
 
 Headless scenario fixtures exercise the same theme, UI renderer, injected
-warning clock, and control commands without opening a window or sleeping:
+warning clock, and control commands without opening a window. They wait only for
+short theme animations to finish, so that every run draws the same frame:
 
 ```sh
 vigil-sim scenario tests/fixtures/sim/warning-commit.toml
 ```
 
-The JSON result includes final mode/phase, the event trace, and a stable frame
-hash. Optional `expect_mode` and `expect_phase` fields make a fixture fail fast
+The JSON result includes final mode/phase, the `outputs` array, the event trace,
+and a stable hash of the frame with every monitor in it. `export PATH.png` writes
+that frame. Optional `expect_mode` and `expect_phase` fields make a fixture fail fast
 when its contract changes.
 
 `vigil-lock --wait` detaches and returns success only after the compositor has
