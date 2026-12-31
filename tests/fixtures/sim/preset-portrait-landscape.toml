@@ -1,0 +1,3 @@
+mode = "lock"
+commands = ["preset portrait-landscape"]
+expect_mode = "Lock"

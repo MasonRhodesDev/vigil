@@ -5,21 +5,64 @@ root=$(CDPATH='' cd -- "$(dirname -- "$0")/.." && pwd)
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 
-for fixture in warning-commit warning-cancel warning-hotplug tint-only; do
-    first="$work/$fixture.first.json"
-    second="$work/$fixture.second.json"
+play() {
     cargo run --quiet --manifest-path "$root/Cargo.toml" -p vigil-sim -- \
-        scenario "$root/tests/fixtures/sim/$fixture.toml" >"$first"
-    cargo run --quiet --manifest-path "$root/Cargo.toml" -p vigil-sim -- \
-        scenario "$root/tests/fixtures/sim/$fixture.toml" >"$second"
-    cmp "$first" "$second"
-    jq -e '.frame_hash | length == 16' "$first" >/dev/null
+        scenario "$root/tests/fixtures/sim/$1.toml"
+}
+
+expect() {
+    if ! jq -e "$2" "$work/$1.first.json" >/dev/null; then
+        printf 'vigil-sim scenario %s does not satisfy: %s\n' "$1" "$2" >&2
+        jq . "$work/$1.first.json" >&2
+        exit 1
+    fi
+}
+
+for path in "$root"/tests/fixtures/sim/*.toml; do
+    fixture=$(basename "$path" .toml)
+    play "$fixture" >"$work/$fixture.first.json"
+    play "$fixture" >"$work/$fixture.second.json"
+    cmp "$work/$fixture.first.json" "$work/$fixture.second.json"
+    expect "$fixture" '.frame_hash | length == 16'
+    expect "$fixture" '[.outputs[] | select(.focused)] | length == 1'
+    expect "$fixture" '[.outputs[] | select(.origin)] | length == 1'
 done
 
-jq -e '.mode == "Lock" and .warning_phase == null' \
-    "$work/warning-commit.first.json" >/dev/null
-jq -e '.mode == "Login"' "$work/warning-cancel.first.json" >/dev/null
-jq -e '.mode == "Login"' "$work/warning-hotplug.first.json" >/dev/null
-jq -e '.mode == "Warning" and .warning_phase == "prelock"' \
-    "$work/tint-only.first.json" >/dev/null
-echo "vigil-sim scenario is deterministic"
+expect warning-commit '.mode == "Lock" and .warning_phase == null'
+expect warning-cancel '.mode == "Login"'
+expect warning-hotplug '.mode == "Login"'
+expect tint-only '.mode == "Warning" and .warning_phase == "prelock"'
+
+shape='[.outputs[] | [.connector, .position, .panel_size, .scene_size, .scale, .transform]]'
+expect preset-laptop-only "$shape"' == [
+    ["eDP-1", [0, 0], [1280, 800], [1280, 800], 1, 0]]'
+expect preset-dual-landscape "$shape"' == [
+    ["DP-1", [0, 0], [1920, 1080], [1920, 1080], 1, 0],
+    ["DP-2", [1920, 0], [1920, 1080], [1920, 1080], 1, 0]]'
+expect preset-portrait-landscape "$shape"' == [
+    ["DP-1", [0, 0], [1920, 1080], [1080, 1920], 1, 1],
+    ["DP-2", [1080, 0], [1920, 1080], [1920, 1080], 1, 0]]'
+expect preset-fractional "$shape"' == [
+    ["eDP-1", [0, 0], [2560, 1600], [2560, 1600], 1.5, 0],
+    ["DP-1", [1707, 0], [1920, 1080], [1920, 1080], 1, 0]]'
+expect preset-hotplug "$shape"' == [
+    ["eDP-1", [0, 0], [1280, 800], [1280, 800], 1, 0],
+    ["DP-1", [1280, 0], [1920, 1080], [1920, 1080], 1, 0]]'
+
+plugged='[.outputs[].connector] == ["DP-1", "DP-2", "HDMI-A-1"]'
+unplugged='[.outputs[].connector] == ["DP-1"]'
+one_panel='.warning_phase == null and [.outputs[] | select(.panel_visible)] == [.outputs[] | select(.focused)]'
+changed='(.trace | map(startswith("output: ")) | index(true))'
+locked='(.trace | index("state: Lock"))'
+
+for moment in frost hold wallpaper; do
+    expect "$moment-plug" ".mode == \"Login\" and $locked == null and $plugged and $one_panel"
+    expect "$moment-unplug" ".mode == \"Login\" and $locked == null and $unplugged and $one_panel"
+done
+for moment in committing locked; do
+    if [ "$moment" = committing ]; then order='<'; else order='>'; fi
+    expect "$moment-plug" ".mode == \"Lock\" and $changed $order $locked and $plugged and $one_panel"
+    expect "$moment-unplug" ".mode == \"Lock\" and $changed $order $locked and $unplugged and $one_panel"
+done
+
+echo "vigil-sim scenarios are deterministic and hold on every output"

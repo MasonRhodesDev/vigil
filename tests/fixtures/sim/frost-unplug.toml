@@ -1,0 +1,3 @@
+mode = "warning"
+commands = ["preset dual-landscape", "goto frost", "unplug"]
+expect_mode = "Login"

@@ -1,0 +1,3 @@
+mode = "lock"
+commands = ["preset dual-landscape"]
+expect_mode = "Lock"

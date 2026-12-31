@@ -1,0 +1,3 @@
+mode = "lock"
+commands = ["preset fractional"]
+expect_mode = "Lock"

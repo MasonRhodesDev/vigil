@@ -1,0 +1,3 @@
+mode = "lock"
+commands = ["preset laptop-only"]
+expect_mode = "Lock"
