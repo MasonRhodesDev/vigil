@@ -10,7 +10,7 @@ use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use font8x8::{BASIC_FONTS, UnicodeFonts};
+use control::ControlCommand;
 use serde::Deserialize;
 use softbuffer::{Context, Surface};
 use vigil_core::{AuthUi, FrameTarget, InputEvent, KeyText, OutputId};
@@ -24,9 +24,12 @@ use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
 use winit::keyboard::{Key, NamedKey};
 use winit::window::{Window, WindowAttributes, WindowId};
 
+mod board;
+mod control;
+mod draw;
+
 const WIDTH: u32 = 1280;
 const HEIGHT: u32 = 800;
-const DRAWER_WIDTH: u32 = 420;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Mode {
@@ -189,50 +192,6 @@ struct UserCommand(String, std::sync::mpsc::SyncSender<Result<(), String>>);
 struct PendingAck {
     sender: std::sync::mpsc::SyncSender<Result<(), String>>,
     export: Option<std::path::PathBuf>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-enum ControlCommand {
-    State(Mode),
-    LockWait,
-    Pause,
-    Resume,
-    Advance(u64),
-    Commit,
-    Cancel,
-    Hotplug,
-    Blur(Option<bool>),
-    Drawer(Option<bool>),
-    Export(std::path::PathBuf),
-}
-
-fn parse_control_command(command: &str) -> Result<ControlCommand, String> {
-    let words = command.split_whitespace().collect::<Vec<_>>();
-    match words.as_slice() {
-        ["state", mode] => Mode::parse(mode)
-            .map(ControlCommand::State)
-            .ok_or_else(|| format!("unknown state {mode:?}")),
-        ["lock", "--wait"] => Ok(ControlCommand::LockWait),
-        ["pause"] => Ok(ControlCommand::Pause),
-        ["resume"] => Ok(ControlCommand::Resume),
-        ["advance", ms] => ms
-            .parse::<u64>()
-            .map(ControlCommand::Advance)
-            .map_err(|_| format!("invalid millisecond value {ms:?}")),
-        ["commit"] => Ok(ControlCommand::Commit),
-        ["cancel"] => Ok(ControlCommand::Cancel),
-        ["hotplug"] => Ok(ControlCommand::Hotplug),
-        ["blur", "on"] => Ok(ControlCommand::Blur(Some(true))),
-        ["blur", "off"] => Ok(ControlCommand::Blur(Some(false))),
-        ["blur", "toggle"] => Ok(ControlCommand::Blur(None)),
-        ["drawer", "open"] => Ok(ControlCommand::Drawer(Some(true))),
-        ["drawer", "close"] => Ok(ControlCommand::Drawer(Some(false))),
-        ["drawer", "toggle"] => Ok(ControlCommand::Drawer(None)),
-        ["export", path] => Ok(ControlCommand::Export((*path).into())),
-        ["export"] => Err("export requires a PNG path".into()),
-        [] => Err("empty command".into()),
-        _ => Err(format!("unknown command {command:?}")),
-    }
 }
 
 impl Simulator {
@@ -478,9 +437,14 @@ impl Simulator {
             .iter()
             .map(|px| u32::from_le_bytes([px[0], px[1], px[2], 0]))
             .collect();
-        draw_hamburger(&mut canvas);
+        board::draw_hamburger(&mut canvas);
         if self.drawer_open {
-            draw_drawer(&mut canvas, self.mode);
+            let status = board::Status {
+                mode: self.mode,
+                paused: self.paused,
+                blur: self.blur_enabled,
+            };
+            board::draw(&mut canvas, &status);
         }
         for y in 0..size.height {
             let source_y = y * HEIGHT / size.height;
@@ -665,99 +629,68 @@ impl Simulator {
         }
     }
 
-    fn control_click(&mut self) {
-        let y = self.pointer.y.max(0.0) as u32;
-        if (112..154).contains(&y) {
-            self.select_mode(Mode::Login);
-        } else if (166..208).contains(&y) {
-            self.select_mode(Mode::Lock);
-        } else if (220..262).contains(&y) {
-            self.select_mode(Mode::Warning);
-        } else if (316..348).contains(&y) {
-            self.select_mode(Mode::Warning);
-            self.trace.borrow_mut().push("warning: restart".into());
-        } else if (358..390).contains(&y) {
-            self.paused = !self.paused;
-            self.record("warning: pause/resume");
-        } else if (400..432).contains(&y) {
-            self.sim_now += Duration::from_secs(1);
-            self.record("warning: advance 1s");
-        } else if (442..474).contains(&y) && self.mode == Mode::Warning {
-            self.trace.borrow_mut().push("warning: commit".into());
-            let cmds = self.step_flow(FlowEvent::CommitRequested);
-            self.run_flow(cmds);
-        } else if (484..516).contains(&y) && self.mode == Mode::Warning {
-            self.trace.borrow_mut().push("warning: cancel".into());
-            let cmds = self.step_flow(FlowEvent::Input(InputEvent::Key {
-                keysym: 1,
-                utf8: None,
-                pressed: true,
-            }));
-            self.run_flow(cmds);
-        } else if (526..558).contains(&y) && self.mode == Mode::Warning {
-            self.trace.borrow_mut().push("warning: hotplug".into());
-            let cmds = self.step_flow(FlowEvent::OutputAdded);
-            self.run_flow(cmds);
-        } else if (568..600).contains(&y) {
-            self.blur_enabled = !self.blur_enabled;
-            self.trace.borrow_mut().push("warning: toggle blur".into());
+    fn board_click(&mut self) {
+        let (x, y) = (
+            self.pointer.x.max(0.0) as u32,
+            self.pointer.y.max(0.0) as u32,
+        );
+        let Some(command) = board::hit(x, y) else {
+            return;
+        };
+        if let Err(error) = self.execute(command.clone()) {
+            self.record(format!("command rejected: {error}"));
         }
     }
 
-    fn handle_shortcut(&mut self, key: &Key) -> bool {
+    fn shortcut(&self, key: &Key) -> Option<ControlCommand> {
+        let warning = self.mode == Mode::Warning;
         match key {
-            Key::Named(NamedKey::F1) => self.select_mode(Mode::Login),
-            Key::Named(NamedKey::F2) => self.select_mode(Mode::Lock),
-            Key::Named(NamedKey::F3) => self.select_mode(Mode::Warning),
-            Key::Named(NamedKey::Space) if self.mode == Mode::Warning => {
-                self.paused = !self.paused;
-                self.record("warning: pause/resume (keyboard)");
-            }
-            Key::Named(NamedKey::ArrowRight) if self.mode == Mode::Warning && self.paused => {
-                self.sim_now += Duration::from_secs(1);
-                self.record("warning: advance 1s (keyboard)");
+            Key::Named(NamedKey::F1) => Some(ControlCommand::State(Mode::Login)),
+            Key::Named(NamedKey::F2) => Some(ControlCommand::State(Mode::Lock)),
+            Key::Named(NamedKey::F3) => Some(ControlCommand::State(Mode::Warning)),
+            Key::Named(NamedKey::Space) if warning => Some(ControlCommand::Pause(None)),
+            Key::Named(NamedKey::ArrowRight) if warning && self.paused => {
+                Some(ControlCommand::Advance(1000))
             }
             Key::Character(key) if key.eq_ignore_ascii_case("d") => {
-                self.drawer_open = !self.drawer_open;
-                self.record("drawer: toggle (keyboard)");
+                Some(ControlCommand::Drawer(None))
             }
-            Key::Character(key) if key.eq_ignore_ascii_case("b") && self.mode == Mode::Warning => {
-                self.blur_enabled = !self.blur_enabled;
-                self.record("warning: toggle blur (keyboard)");
+            Key::Character(key) if key.eq_ignore_ascii_case("b") && warning => {
+                Some(ControlCommand::Blur(None))
             }
-            _ => return false,
+            _ => None,
         }
-        if let Some(window) = self.window.as_ref() {
-            window.request_redraw();
-        }
-        true
     }
 
-    fn apply_command(&mut self, command: &str) -> Result<Option<std::path::PathBuf>, String> {
+    fn execute(&mut self, command: ControlCommand) -> Result<Option<std::path::PathBuf>, String> {
         let mut export = None;
-        match parse_control_command(command)? {
+        match command {
             ControlCommand::LockWait => self.select_mode(Mode::Lock),
             ControlCommand::State(mode) => self.select_mode(mode),
-            ControlCommand::Pause => {
-                self.paused = true;
-                self.record("warning: pause (socket)");
+            ControlCommand::Restart => {
+                self.record("warning: restart");
+                self.select_mode(Mode::Warning);
             }
-            ControlCommand::Resume => {
-                self.paused = false;
+            ControlCommand::Pause(value) => {
+                self.paused = value.unwrap_or(!self.paused);
                 self.last_tick = Instant::now();
-                self.record("warning: resume (socket)");
+                self.record(if self.paused {
+                    "warning: pause"
+                } else {
+                    "warning: resume"
+                });
             }
             ControlCommand::Advance(ms) if self.mode == Mode::Warning => {
                 self.sim_now += Duration::from_millis(ms);
-                self.record(format!("warning: advance {ms}ms (socket)"));
+                self.record(format!("warning: advance {ms}ms"));
             }
             ControlCommand::Commit if self.mode == Mode::Warning => {
-                self.record("warning: commit (socket)");
+                self.record("warning: commit");
                 let cmds = self.step_flow(FlowEvent::CommitRequested);
                 self.run_flow(cmds);
             }
             ControlCommand::Cancel if self.mode == Mode::Warning => {
-                self.record("warning: cancel (socket)");
+                self.record("warning: cancel");
                 let cmds = self.step_flow(FlowEvent::Input(InputEvent::Key {
                     keysym: 1,
                     utf8: None,
@@ -766,17 +699,17 @@ impl Simulator {
                 self.run_flow(cmds);
             }
             ControlCommand::Hotplug if self.mode == Mode::Warning => {
-                self.record("warning: hotplug (socket)");
+                self.record("warning: hotplug");
                 let cmds = self.step_flow(FlowEvent::OutputAdded);
                 self.run_flow(cmds);
             }
             ControlCommand::Blur(value) if self.mode == Mode::Warning => {
                 self.blur_enabled = value.unwrap_or(!self.blur_enabled);
-                self.record("warning: blur changed (socket)");
+                self.record("warning: blur changed");
             }
             ControlCommand::Drawer(value) => {
                 self.drawer_open = value.unwrap_or(!self.drawer_open);
-                self.record("drawer: changed (socket)");
+                self.record("drawer: changed");
             }
             ControlCommand::Export(path) => {
                 self.record(format!("frame: export {}", path.display()));
@@ -845,14 +778,14 @@ impl ApplicationHandler<UserCommand> for Simulator {
                     let x = self.pointer.x.max(0.0) as u32;
                     let y = self.pointer.y.max(0.0) as u32;
                     if (!self.drawer_open && x < 56 && y < 56)
-                        || (self.drawer_open && x < DRAWER_WIDTH)
+                        || (self.drawer_open && x < board::WIDTH)
                     {
                         if !self.drawer_open {
                             self.drawer_open = true;
                         } else if x < 56 && y < 56 {
                             self.drawer_open = false;
                         } else {
-                            self.control_click();
+                            self.board_click();
                         }
                         if let Some(window) = self.window.as_ref() {
                             window.request_redraw();
@@ -877,7 +810,10 @@ impl ApplicationHandler<UserCommand> for Simulator {
             }
             WindowEvent::KeyboardInput { event, .. } => {
                 let pressed = event.state == ElementState::Pressed;
-                if pressed && self.handle_shortcut(&event.logical_key) {
+                if pressed && let Some(command) = self.shortcut(&event.logical_key) {
+                    if let Err(error) = self.execute(command) {
+                        self.record(format!("command rejected: {error}"));
+                    }
                     return;
                 }
                 let (keysym, utf8) = key_event(&event.logical_key);
@@ -920,7 +856,7 @@ impl ApplicationHandler<UserCommand> for Simulator {
     }
 
     fn user_event(&mut self, _event_loop: &ActiveEventLoop, event: UserCommand) {
-        match self.apply_command(&event.0) {
+        match control::parse(&event.0).and_then(|command| self.execute(command)) {
             Ok(export) => {
                 self.pending_acks.push(PendingAck {
                     sender: event.1,
@@ -978,110 +914,6 @@ fn start_control_socket(
             }
         }
     });
-}
-
-fn draw_hamburger(pixels: &mut [u32]) {
-    fill_rect(pixels, (WIDTH, HEIGHT), 12, 12, 44, 40, 0x00_251f1c);
-    for y in [21, 27, 33] {
-        fill_rect(pixels, (WIDTH, HEIGHT), 22, y, 20, 2, 0x00_fff5ee);
-    }
-}
-
-fn draw_drawer(pixels: &mut [u32], mode: Mode) {
-    fill_rect(
-        pixels,
-        (WIDTH, HEIGHT),
-        0,
-        0,
-        DRAWER_WIDTH,
-        HEIGHT,
-        0x00_110e0c,
-    );
-    draw_text(pixels, 24, 22, "VIGIL SIMULATION", 0x00_ffb77a, 2);
-    draw_text(pixels, 24, 52, "HOST SESSION UNAFFECTED", 0x00_b7ada6, 1);
-    draw_text(pixels, 24, 88, "STATE", 0x00_f4eee9, 1);
-    for (idx, (state, label)) in [
-        (Mode::Login, "LOGIN"),
-        (Mode::Lock, "LOCK"),
-        (Mode::Warning, "IDLE WARNING"),
-    ]
-    .iter()
-    .enumerate()
-    {
-        let y = 112 + idx as u32 * 54;
-        fill_rect(
-            pixels,
-            (WIDTH, HEIGHT),
-            24,
-            y,
-            372,
-            42,
-            if *state == mode {
-                0x00_a95f2c
-            } else {
-                0x00_352b26
-            },
-        );
-        draw_text(pixels, 40, y + 13, label, 0x00_fff5ee, 1);
-    }
-    draw_text(pixels, 24, 292, "WARNING CONTROLS", 0x00_f4eee9, 1);
-    for (idx, label) in [
-        "RESTART TIMELINE",
-        "PAUSE / RESUME",
-        "+ 1 SECOND",
-        "COMMIT NOW",
-        "CANCEL INPUT",
-        "HOTPLUG",
-        "TOGGLE BLUR",
-    ]
-    .iter()
-    .enumerate()
-    {
-        let y = 316 + idx as u32 * 42;
-        fill_rect(pixels, (WIDTH, HEIGHT), 24, y, 372, 32, 0x00_251f1c);
-        draw_text(pixels, 40, y + 9, label, 0x00_ddd3cc, 1);
-    }
-}
-
-fn fill_rect(
-    pixels: &mut [u32],
-    canvas: (u32, u32),
-    x: u32,
-    y: u32,
-    width: u32,
-    height: u32,
-    color: u32,
-) {
-    let (canvas_width, canvas_height) = canvas;
-    for row in y..(y + height).min(canvas_height) {
-        let start = (row * canvas_width + x) as usize;
-        let end = (row * canvas_width + (x + width).min(canvas_width)) as usize;
-        pixels[start..end].fill(color);
-    }
-}
-
-fn draw_text(pixels: &mut [u32], x: u32, y: u32, text: &str, color: u32, scale: u32) {
-    let mut pen_x = x;
-    for ch in text.chars() {
-        if let Some(glyph) = BASIC_FONTS.get(ch) {
-            for (gy, bits) in glyph.iter().enumerate() {
-                for gx in 0..8 {
-                    if bits & (1 << gx) != 0 {
-                        fill_rect(
-                            pixels,
-                            (WIDTH, HEIGHT),
-                            pen_x + gx * scale,
-                            y + gy as u32 * scale,
-                            scale,
-                            scale,
-                            color,
-                        );
-                    }
-                }
-            }
-        }
-        pen_x += 9 * scale;
-    }
 }
 
 fn fake_desktop() -> Vec<u8> {
@@ -1243,8 +1075,8 @@ fn run_scenario(platform: VigilPlatform, path: &std::path::Path) -> Result<(), S
     simulator.update_warning();
     render_scenario_frame(&mut simulator)?;
     for command in &fixture.commands {
-        let _ = simulator
-            .apply_command(command)
+        let _ = control::parse(command)
+            .and_then(|command| simulator.execute(command))
             .map_err(|error| format!("scenario command {command:?}: {error}"))?;
         render_scenario_frame(&mut simulator)?;
     }
@@ -1342,26 +1174,6 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn control_parser_accepts_wait_and_rejects_malformed_commands() {
-        assert_eq!(
-            parse_control_command("lock --wait").unwrap(),
-            ControlCommand::LockWait
-        );
-        assert_eq!(
-            parse_control_command("advance 125").unwrap(),
-            ControlCommand::Advance(125)
-        );
-        assert!(parse_control_command("advance tomorrow").is_err());
-        assert!(parse_control_command("lock --maybe").is_err());
-        assert!(parse_control_command("state locked-ish").is_err());
-        assert_eq!(
-            parse_control_command("export /tmp/frame.png").unwrap(),
-            ControlCommand::Export("/tmp/frame.png".into())
-        );
-        assert!(parse_control_command("export").is_err());
-    }
 
     #[test]
     fn warning_blend_has_exact_endpoints() {
