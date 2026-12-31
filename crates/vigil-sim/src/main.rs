@@ -358,7 +358,7 @@ impl Simulator {
                 scene.set_users(&["alice".into()]);
                 scene.set_sessions(&[]);
                 scene.show_prompt("Password:", true);
-                scene.set_status_banner("SIMULATED LOCK — host session unaffected");
+                scene.set_status_banner("SIMULATED LOCK, host session unaffected");
             }
             Mode::Warning => {
                 scene.set_background((*self.desktop_sharp).clone(), WIDTH, HEIGHT);
@@ -366,7 +366,7 @@ impl Simulator {
                 scene.set_power_visible(false);
                 scene.set_users(&[]);
                 scene.set_sessions(&[]);
-                scene.show_info("SIMULATED WARNING — press any key to cancel");
+                scene.show_info("SIMULATED WARNING, press any key to cancel");
                 scene.set_status_banner("Frost stage (simulated compositor blur)");
                 let mut policy = self.config.clone().unwrap_or_default();
                 if policy.warning.duration_ms == 0 {
@@ -404,7 +404,7 @@ impl Simulator {
         self.write_state();
         if let Some(window) = self.window.as_ref() {
             window.set_title(&format!(
-                "Vigil Simulation — {:?} — HOST SESSION UNAFFECTED",
+                "Vigil Simulation, {:?}, HOST SESSION UNAFFECTED",
                 self.mode
             ));
             window.request_redraw();
@@ -798,10 +798,7 @@ impl ApplicationHandler<UserCommand> for Simulator {
         if self.window.is_some() {
             return;
         }
-        let title = format!(
-            "Vigil Simulation — {:?} — HOST SESSION UNAFFECTED",
-            self.mode
-        );
+        let title = format!("Vigil Simulation, {:?}, HOST SESSION UNAFFECTED", self.mode);
         let attributes = WindowAttributes::default()
             .with_title(title)
             .with_resizable(false)
