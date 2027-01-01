@@ -15,12 +15,12 @@ use greetd_ipc::codec::SyncCodec;
 use greetd_ipc::{AuthMessageType, ErrorType, Request, Response};
 use proptest::prelude::*;
 use proptest::test_runner::{Config, RngAlgorithm, TestCaseError, TestRng, TestRunner};
-use vigil_auth::{AuthMachine, Prompt};
+use vigil_auth::testing::{Greeter, USERS};
 use vigil_core::{AuthUi, Secret, UiMessage};
+use vigil_flow::{Prompt, SessionChoice};
 
 mod token;
 
-const USERS: [&str; 3] = ["alice", "bob", "carol"];
 const MARK: &str = "Zq7typed";
 const ECHO: &str = "{user}";
 const HEAD: usize = 32;
@@ -301,11 +301,22 @@ fn drive(greetd: &Greetd, case: &Case) -> Vec<Event> {
     let trace = Trace::default();
     let server = greetd.serve(case, trace.clone());
     let socket = greetd.dir.join("greetd.sock");
-    let mut machine =
-        AuthMachine::connect(socket.to_str()).expect("connect to the scripted greetd");
+    let mut machine = Greeter::connect(socket.to_str()).expect("connect to the scripted greetd");
     let mut ui = Ui(trace.clone());
     let mut journal = Journal::open();
-    machine.set_session(vec!["session".into()], Vec::new());
+    let picked = case.ops.iter().filter_map(|op| match op {
+        Op::Session(command) => Some(command.clone()),
+        _ => None,
+    });
+    let sessions: Vec<SessionChoice> = std::iter::once(vec!["session".to_owned()])
+        .chain(picked)
+        .map(|cmd| SessionChoice {
+            cmd,
+            env: Vec::new(),
+        })
+        .collect();
+    let mut picks = 1..sessions.len();
+    machine.set_sessions(sessions);
     machine.set_default_user(case.default_user.map(|user| USERS[user].to_owned()));
     machine.set_unprompted(case.unprompted.map(|user| USERS[user].to_owned()));
     machine.set_first_questions(
@@ -333,9 +344,9 @@ fn drive(greetd: &Greetd, case: &Case) -> Vec<Event> {
             }
             Op::Enter => machine.handle(UiMessage::Respond(Secret::default()), &mut ui),
             Op::Escape => machine.handle(UiMessage::Cancel, &mut ui),
-            Op::Session(command) => {
-                machine.set_session(command.clone(), Vec::new());
-                machine.handle(UiMessage::SelectSession(0), &mut ui)
+            Op::Session(_) => {
+                let row = picks.next().expect("one row per picked session");
+                machine.handle(UiMessage::SelectSession(row), &mut ui)
             }
         };
         let mut events = trace.lock().unwrap();

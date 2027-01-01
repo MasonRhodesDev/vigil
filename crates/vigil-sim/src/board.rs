@@ -2,6 +2,7 @@ use vigil_core::Rect;
 
 use crate::control::{ControlCommand, Moment, Pick};
 use crate::draw::{GLYPH, draw_text, fill_rect};
+use crate::login::Start;
 use crate::outputs::{PRESETS, Preset};
 use crate::{HEIGHT, Mode};
 
@@ -18,6 +19,7 @@ const PADDING: u32 = 12;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Section {
     State,
+    Login,
     Preset,
     Moment,
     Controls,
@@ -27,6 +29,7 @@ impl Section {
     const fn title(self) -> &'static str {
         match self {
             Self::State => "STATE",
+            Self::Login => "LOGIN STARTS WITH",
             Self::Preset => "PRESET",
             Self::Moment => "JUMP TO",
             Self::Controls => "CONTROLS",
@@ -47,6 +50,10 @@ const fn preset(index: usize) -> Item {
         preset.label,
         ControlCommand::Preset(preset),
     )
+}
+
+const fn login(label: &'static str, start: Start) -> Item {
+    item(Section::Login, label, ControlCommand::Login(start))
 }
 
 const fn moment(label: &'static str, moment: Moment) -> Item {
@@ -73,6 +80,11 @@ pub static ITEMS: &[Item] = &[
         "IDLE WARNING",
         ControlCommand::State(Mode::Warning),
     ),
+    login("ACCOUNT LIST", Start::Listed),
+    login("NAME ONLY", Start::Name),
+    login("FIXED ACCOUNT", Start::Fixed),
+    login("LOGIN PAUSED", Start::Paused),
+    login("NOTHING TO ASK", Start::Unasked),
     preset(0),
     preset(1),
     preset(2),

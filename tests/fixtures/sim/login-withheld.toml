@@ -1,0 +1,4 @@
+mode = "login"
+commands = ["user 1", "type vigil", "press enter"]
+expect_mode = "Login"
+expect_login = "asked"

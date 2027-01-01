@@ -1,0 +1,4 @@
+mode = "login"
+commands = ["login paused"]
+expect_mode = "Login"
+expect_login = "username"

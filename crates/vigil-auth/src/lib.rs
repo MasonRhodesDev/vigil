@@ -1,14 +1,16 @@
 #![forbid(unsafe_code)]
 
-use std::collections::BTreeMap;
 use std::env;
 use std::io::{Read, Write};
 use std::net::Shutdown;
 use std::os::unix::net::UnixStream;
 
 use greetd_ipc::{AuthMessageType, Request, Response};
-use vigil_core::{AuthUi, Secret, UiMessage};
+use vigil_flow::{GreetEvent, GreetdReply, GreetdRequest, Prompt, SessionChoice};
 use vigil_secret::{Zeroize, Zeroizing};
+
+#[cfg(any(test, feature = "testing"))]
+pub mod testing;
 
 #[derive(Debug)]
 pub struct AuthError(pub String);
@@ -19,27 +21,6 @@ impl std::fmt::Display for AuthError {
     }
 }
 impl std::error::Error for AuthError {}
-
-pub fn friendly_error(description: &str) -> String {
-    let Some((call, code)) = description.split_once(": ") else {
-        return description.to_string();
-    };
-    if !call.starts_with("pam_") {
-        return description.to_string();
-    }
-    let text = match code.trim() {
-        "AUTH_ERR" | "USER_UNKNOWN" => "Incorrect password",
-        "MAXTRIES" => "Too many failed attempts. Try again later.",
-        "PERM_DENIED" => "Access denied",
-        "ACCT_EXPIRED" => "This account has expired",
-        "NEW_AUTHTOK_REQD" | "AUTHTOK_EXPIRED" => "Your password has expired",
-        "AUTHINFO_UNAVAIL" | "CRED_INSUFFICIENT" | "SERVICE_ERR" | "SYSTEM_ERR" => {
-            "Sign-in is unavailable right now"
-        }
-        _ => "Sign-in failed",
-    };
-    text.to_string()
-}
 
 // A reply carries one PAM message or one error line, and libpam caps a
 // message at 512 bytes, so anything near this size is not a reply.
@@ -77,74 +58,8 @@ pub fn read_response(stream: &mut impl Read) -> Result<Response, ResponseError> 
     serde_json::from_slice(&body).map_err(ResponseError::Malformed)
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum State {
-    Idle,
-    AwaitingUser,
-    AwaitingCommit,
-    AwaitingPrompt,
-    Complete,
-}
-
-pub const USERNAME_PROMPT: &str = "Username";
-pub const PASSWORD_PROMPT: &str = "Password";
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Prompt {
-    pub text: String,
-    pub secret: bool,
-}
-
-impl Prompt {
-    fn password() -> Self {
-        Self {
-            text: PASSWORD_PROMPT.into(),
-            secret: true,
-        }
-    }
-
-    // The PAM worker's locale is unknown here, so behind vigil's own
-    // "Password" label only libpam's untranslated default is recognised.
-    pub fn is_plain_password(&self) -> bool {
-        let label = self
-            .text
-            .trim_end_matches(|c: char| c == ':' || c.is_whitespace());
-        self.secret && label == PASSWORD_PROMPT
-    }
-
-    fn is_the_question_under(&self, field: &Prompt) -> bool {
-        self == field || (*field == Prompt::password() && self.is_plain_password())
-    }
-
-    fn shown(&self) -> String {
-        self.text
-            .chars()
-            .map(|c| if c.is_control() { ' ' } else { c })
-            .collect()
-    }
-}
-
-struct Submitted {
-    text: Secret,
-    field: Prompt,
-}
-
 pub struct AuthMachine {
     stream: UnixStream,
-    command: Vec<String>,
-    env: Vec<String>,
-    state: State,
-    user: Option<String>,
-    default_user: Option<String>,
-    fixed_user: bool,
-    typed: bool,
-    asked: bool,
-    secret: bool,
-    spoke: bool,
-    unprompted: Option<String>,
-    first_questions: BTreeMap<String, Prompt>,
-    stage: String,
-    stage_key: String,
 }
 
 impl AuthMachine {
@@ -156,423 +71,70 @@ impl AuthMachine {
         };
         let stream = UnixStream::connect(&path)
             .map_err(|error| AuthError(format!("connect to {path}: {error}")))?;
-        Ok(Self {
-            stream,
-            command: Vec::new(),
-            env: Vec::new(),
-            state: State::Idle,
-            user: None,
-            default_user: None,
-            fixed_user: false,
-            typed: false,
-            asked: false,
-            secret: false,
-            spoke: false,
-            unprompted: None,
-            first_questions: BTreeMap::new(),
-            stage: String::new(),
-            stage_key: String::new(),
-        })
+        Ok(Self { stream })
     }
 
-    pub fn set_session(&mut self, command: Vec<String>, env: Vec<String>) {
-        self.command = command;
-        self.env = env;
-    }
-
-    pub fn set_default_user(&mut self, user: Option<String>) {
-        self.default_user = user;
-    }
-
-    pub fn set_unprompted(&mut self, user: Option<String>) {
-        self.unprompted = user;
-    }
-
-    pub fn unprompted(&self) -> Option<&str> {
-        self.unprompted.as_deref()
-    }
-
-    pub fn spoke(&self) -> bool {
-        self.spoke
-    }
-
-    pub fn set_first_questions(&mut self, questions: BTreeMap<String, Prompt>) {
-        self.first_questions = questions;
-    }
-
-    pub fn first_question(&self) -> Option<&Prompt> {
-        self.first_questions.get(self.user.as_deref()?)
-    }
-
-    pub fn typed_user(&self) -> bool {
-        self.typed
-    }
-
-    pub fn user(&self) -> Option<&str> {
-        self.user.as_deref()
-    }
-
-    pub fn is_complete(&self) -> bool {
-        self.state == State::Complete
-    }
-
-    pub fn awaiting_username(&self) -> bool {
-        self.state == State::AwaitingUser
-    }
-
-    pub fn stage(&self) -> &str {
-        &self.stage
-    }
-
-    fn logged_user(&self) -> &str {
-        match &self.user {
-            Some(_) if self.typed => "<typed>",
-            Some(user) => user,
-            None => "<none>",
-        }
-    }
-
-    fn log_stage(&mut self, prompt: &Prompt, local: bool) {
-        let kind = if prompt.secret { "secret" } else { "visible" };
-        let origin = if local { " local" } else { "" };
-        let user = self.logged_user().to_owned();
-        let key = format!("user={user} prompt={:?} {kind}{origin}", prompt.text);
-        if key == self.stage_key {
-            return;
-        }
-        let own = prompt.text == USERNAME_PROMPT || prompt.text == PASSWORD_PROMPT;
-        let shown = if self.typed && !own {
-            "<hidden>".to_owned()
-        } else {
-            format!("{:?}", prompt.text)
-        };
-        self.stage = format!("user={user} prompt={shown} {kind}{origin}");
-        self.stage_key = key;
-        vigil_log::say!("vigil: auth stage {}", self.stage);
-    }
-
-    // Escaped, so text from greetd cannot start a journal line of its own,
-    // and hidden when it repeats a typed name, which may be a password.
-    fn journaled(&self, text: &str) -> String {
-        match &self.user {
-            Some(name) if self.typed && text.contains(name.as_str()) => "<hidden>".to_owned(),
-            _ => format!("{text:?}"),
-        }
-    }
-
-    fn show_error(&mut self, ui: &mut dyn AuthUi, description: &str) -> String {
-        self.stage.clear();
-        self.stage_key.clear();
-        let text = friendly_error(description);
-        vigil_log::say!("vigil: auth: greetd error: {}", self.journaled(description));
-        ui.show_error(&text);
-        text
-    }
-
-    pub fn begin(&mut self, user: Option<&str>, ui: &mut dyn AuthUi) -> Result<(), AuthError> {
-        self.fixed_user = user.is_some();
-        self.choose(user, false, ui)
-    }
-
-    pub fn select_user(
-        &mut self,
-        user: Option<&str>,
-        ui: &mut dyn AuthUi,
-    ) -> Result<(), AuthError> {
-        if self.state == State::Complete {
-            return Err(AuthError("session has already started".into()));
-        }
-        self.fixed_user = false;
-        self.close(ui)?;
-        self.choose(user, false, ui)
-    }
-
-    fn choose(
-        &mut self,
-        user: Option<&str>,
-        typed: bool,
-        ui: &mut dyn AuthUi,
-    ) -> Result<(), AuthError> {
-        let Some(user) = user else {
-            self.prompt_username(ui);
-            return Ok(());
-        };
-        self.user = Some(user.to_owned());
-        self.typed = typed;
-        if self.unprompted.as_deref() == Some(user) {
-            vigil_log::say!("vigil: auth unasked user={}", self.logged_user());
-            ui.reset_input();
-            // The next submit is matched against this user's question, so a
-            // failed open must not leave the previous user's field up.
-            return self.open(None, ui).inspect_err(|_| self.offer(ui));
-        }
-        self.offer(ui);
-        Ok(())
-    }
-
-    fn prompt_username(&mut self, ui: &mut dyn AuthUi) {
-        self.user = None;
-        self.typed = false;
-        ui.reset_input();
-        ui.show_prompt(USERNAME_PROMPT, false);
-        self.state = State::AwaitingUser;
-        let prompt = Prompt {
-            text: USERNAME_PROMPT.into(),
-            secret: false,
-        };
-        self.log_stage(&prompt, true);
-    }
-
-    fn offered(&self) -> Prompt {
-        self.first_question()
-            .cloned()
-            .unwrap_or_else(Prompt::password)
-    }
-
-    fn offer(&mut self, ui: &mut dyn AuthUi) {
-        let prompt = self.offered();
-        ui.reset_input();
-        ui.show_prompt(&prompt.shown(), prompt.secret);
-        self.state = State::AwaitingCommit;
-        self.log_stage(&prompt, true);
-    }
-
-    // greetd can end a conversation that has asked a question only with an
-    // answer or with a failure PAM counts, so none is opened before a submit.
-    fn open(&mut self, submitted: Option<Submitted>, ui: &mut dyn AuthUi) -> Result<(), AuthError> {
-        let Some(user) = self.user.clone() else {
-            self.prompt_username(ui);
-            return Ok(());
-        };
-        vigil_log::say!("vigil: auth open user={}", self.logged_user());
-        self.asked = false;
-        self.spoke = false;
-        let response = self.transact(&Request::CreateSession { username: user }, ui)?;
-        self.process_response(response, submitted, ui)
-    }
-
-    pub fn handle(&mut self, msg: UiMessage, ui: &mut dyn AuthUi) -> Result<(), AuthError> {
-        match msg {
-            UiMessage::Respond(text) => match self.state {
-                State::AwaitingUser => {
-                    #[expect(
-                        clippy::disallowed_methods,
-                        reason = "credential adapter: the username field shares Respond"
-                    )]
-                    let name = text.expose().trim();
-                    if name.is_empty() {
-                        let default = self.default_user.clone();
-                        self.choose(default.as_deref(), false, ui)
-                    } else {
-                        let typed = self.default_user.as_deref() != Some(name);
-                        self.choose(Some(name), typed, ui)
-                    }
-                }
-                State::AwaitingCommit => {
-                    let field = self.offered();
-                    self.open((!text.is_empty()).then_some(Submitted { text, field }), ui)
-                }
-                State::AwaitingPrompt if self.secret && text.is_empty() => Ok(()),
-                State::AwaitingPrompt => {
-                    let response = self.answer(&text, ui)?;
-                    self.process_response(response, None, ui)
-                }
-                State::Idle | State::Complete => {
-                    Err(AuthError("no authentication prompt is pending".into()))
-                }
-            },
-            UiMessage::Cancel if matches!(self.state, State::AwaitingUser | State::Complete) => {
-                Ok(())
-            }
-            UiMessage::Cancel => {
-                self.close(ui)?;
-                if self.fixed_user {
-                    vigil_log::say!("vigil: auth cancel -> restart user={}", self.logged_user());
-                    self.offer(ui);
-                } else {
-                    vigil_log::say!("vigil: auth cancel -> username");
-                    self.prompt_username(ui);
-                }
-                Ok(())
-            }
-            UiMessage::SelectSession(_) | UiMessage::SelectUser(_) => Ok(()),
-            UiMessage::Power(_) => Err(AuthError("power actions are not authentication".into())),
-        }
-    }
-
-    fn close(&mut self, ui: &mut dyn AuthUi) -> Result<(), AuthError> {
-        if self.state != State::AwaitingPrompt {
-            return Ok(());
-        }
-        vigil_log::say!("vigil: auth close user={} unanswered", self.logged_user());
-        let response = self.transact(&Request::CancelSession, ui)?;
-        self.state = State::Idle;
-        match response {
-            Response::Success => Ok(()),
-            Response::Error { description, .. } => {
-                vigil_log::say!(
-                    "vigil: auth: greetd refused the cancel: {}",
-                    self.journaled(&description)
-                );
-                Ok(())
-            }
-            Response::AuthMessage { .. } => Err(AuthError(
-                "greetd returned an authentication message after cancellation".into(),
-            )),
-        }
-    }
-
-    fn heard(&mut self) {
-        self.spoke = true;
-        self.stop_opening_unasked("PAM spoke to");
-    }
-
-    fn stop_opening_unasked(&mut self, why: &str) {
-        if self.unprompted.is_some() && self.unprompted == self.user {
-            vigil_log::say!(
-                "vigil: auth: {why} user={}; no longer opening unasked",
-                self.logged_user()
-            );
-            self.unprompted = None;
-        }
-    }
-
-    fn fail(&mut self, ui: &mut dyn AuthUi, description: &str) {
-        self.stop_opening_unasked("sign-in failed for");
-        let text = self.show_error(ui, description);
-        let _ = self.transact(&Request::CancelSession, ui);
-        self.offer(ui);
-        ui.show_error(&text);
-    }
-
-    fn process_response(
-        &mut self,
-        mut response: Response,
-        mut submitted: Option<Submitted>,
-        ui: &mut dyn AuthUi,
-    ) -> Result<(), AuthError> {
-        loop {
-            match response {
-                Response::AuthMessage {
-                    auth_message_type: kind @ (AuthMessageType::Visible | AuthMessageType::Secret),
-                    auth_message,
-                } => {
-                    let prompt = Prompt {
-                        text: auth_message,
-                        secret: matches!(kind, AuthMessageType::Secret),
-                    };
-                    if !std::mem::replace(&mut self.asked, true)
-                        && let Some(user) = self.user.clone()
-                    {
-                        self.first_questions.insert(user, prompt.clone());
-                    }
-                    self.heard();
-                    match submitted.take() {
-                        Some(submitted) if prompt.is_the_question_under(&submitted.field) => {
-                            response = self.answer(&submitted.text, ui)?;
-                            continue;
-                        }
-                        Some(_) => {
-                            vigil_log::say!(
-                                "vigil: auth withheld user={}; the first question is not the one the field showed",
-                                self.logged_user()
-                            );
-                            ui.reset_input();
-                        }
-                        None => {}
-                    }
-                    ui.show_prompt(&prompt.text, prompt.secret);
-                    self.secret = prompt.secret;
-                    self.state = State::AwaitingPrompt;
-                    self.log_stage(&prompt, false);
-                    return Ok(());
-                }
-                Response::AuthMessage {
-                    auth_message_type,
-                    auth_message,
-                } => {
-                    self.heard();
-                    match auth_message_type {
-                        AuthMessageType::Info => ui.show_info(&auth_message),
-                        AuthMessageType::Error => ui.show_error(&auth_message),
-                        AuthMessageType::Visible | AuthMessageType::Secret => unreachable!(),
-                    }
-                    response =
-                        self.transact(&Request::PostAuthMessageResponse { response: None }, ui)?;
-                }
-                Response::Success => {
-                    vigil_log::say!(
-                        "vigil: [t+{}ms] auth: greetd accepted the credentials, sending start_session",
-                        vigil_core::uptime_ms()
-                    );
-                    let request = Request::StartSession {
-                        cmd: self.command.clone(),
-                        env: self.env.clone(),
-                    };
-                    match self.transact(&request, ui)? {
-                        Response::Success => {
-                            vigil_log::say!(
-                                "vigil: [t+{}ms] auth: start_session accepted",
-                                vigil_core::uptime_ms()
-                            );
-                            self.state = State::Complete;
-                            return Ok(());
-                        }
-                        Response::Error { description, .. } => {
-                            self.fail(ui, &description);
-                            return Ok(());
-                        }
-                        Response::AuthMessage { .. } => {
-                            return Err(AuthError(
-                                "greetd returned an authentication message after start_session"
-                                    .into(),
-                            ));
-                        }
-                    }
-                }
-                Response::Error { description, .. } => {
-                    self.fail(ui, &description);
-                    return Ok(());
-                }
-            }
-        }
-    }
-
-    fn answer(&mut self, answer: &Secret, ui: &mut dyn AuthUi) -> Result<Response, AuthError> {
-        #[expect(
-            clippy::disallowed_methods,
-            reason = "credential adapter: greetd_ipc's request owns the answer as a String"
-        )]
-        let plain = answer.expose().to_owned();
-        let mut request = Request::PostAuthMessageResponse {
-            response: Some(plain),
-        };
-        let result = self.transact(&request, ui);
+    pub fn perform(&mut self, request: GreetdRequest) -> GreetEvent {
+        let mut request = wire_request(request);
+        let response = self.transact(&request);
         if let Request::PostAuthMessageResponse {
             response: Some(plain),
         } = &mut request
         {
             plain.zeroize();
         }
-        result
+        match response {
+            Ok(response) => GreetEvent::Greetd(reply(response)),
+            Err(error) => GreetEvent::GreetdLost(error),
+        }
     }
 
-    fn transact(&mut self, request: &Request, ui: &mut dyn AuthUi) -> Result<Response, AuthError> {
-        ui.set_busy(true);
-        let result = write_request(&mut self.stream, request)
-            .map_err(|error| AuthError(format!("greetd IPC: {error}")))
-            .and_then(|()| {
-                read_response(&mut self.stream).map_err(|error| {
-                    if matches!(error, ResponseError::Oversized(_)) {
-                        // The body was never read, so the stream has lost its framing.
-                        let _ = self.stream.shutdown(Shutdown::Both);
-                    }
-                    // A decode error quotes the reply it could not read.
-                    AuthError(format!("greetd IPC: {}", error.to_string().escape_debug()))
-                })
-            });
-        ui.set_busy(false);
-        result
+    fn transact(&mut self, request: &Request) -> Result<Response, String> {
+        write_request(&mut self.stream, request).map_err(|error| format!("greetd IPC: {error}"))?;
+        read_response(&mut self.stream).map_err(|error| {
+            let body_left_unread = matches!(error, ResponseError::Oversized(_));
+            if body_left_unread {
+                let _ = self.stream.shutdown(Shutdown::Both);
+            }
+            format!("greetd IPC: {}", error.to_string().escape_debug())
+        })
+    }
+}
+
+fn wire_request(request: GreetdRequest) -> Request {
+    match request {
+        GreetdRequest::CreateSession(username) => Request::CreateSession { username },
+        GreetdRequest::Answer(answer) => {
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "credential adapter: greetd_ipc's request owns the answer as a String"
+            )]
+            let response = answer.map(|answer| answer.expose().to_owned());
+            Request::PostAuthMessageResponse { response }
+        }
+        GreetdRequest::StartSession(SessionChoice { cmd, env }) => {
+            Request::StartSession { cmd, env }
+        }
+        GreetdRequest::CancelSession => Request::CancelSession,
+    }
+}
+
+fn reply(response: Response) -> GreetdReply {
+    match response {
+        Response::Success => GreetdReply::Success,
+        Response::Error { description, .. } => GreetdReply::Refused(description),
+        Response::AuthMessage {
+            auth_message_type,
+            auth_message: text,
+        } => match auth_message_type {
+            AuthMessageType::Visible => GreetdReply::Question(Prompt {
+                text,
+                secret: false,
+            }),
+            AuthMessageType::Secret => GreetdReply::Question(Prompt { text, secret: true }),
+            AuthMessageType::Info => GreetdReply::Info(text),
+            AuthMessageType::Error => GreetdReply::Warning(text),
+        },
     }
 }
 
@@ -606,6 +168,7 @@ fn write_request(
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeMap;
     use std::fs;
     use std::io::{Read, Write};
     use std::os::unix::net::UnixListener;
@@ -616,7 +179,10 @@ mod tests {
 
     use greetd_ipc::ErrorType;
     use greetd_ipc::codec::SyncCodec;
+    use vigil_core::{AuthUi, Secret, UiMessage};
+    use vigil_flow::USERNAME_PROMPT;
 
+    use super::testing::Greeter;
     use super::*;
 
     #[derive(Debug, PartialEq)]
@@ -756,8 +322,8 @@ mod tests {
         }
     }
 
-    fn machine(server: &FakeServer) -> AuthMachine {
-        let mut machine = AuthMachine::connect(Some(server.path.to_str().unwrap())).unwrap();
+    fn machine(server: &FakeServer) -> Greeter {
+        let mut machine = Greeter::connect(Some(server.path.to_str().unwrap())).unwrap();
         machine.set_session(
             vec!["sway".into(), "--unsupported-gpu".into()],
             vec!["XDG_SESSION_TYPE=wayland".into()],
@@ -880,36 +446,6 @@ mod tests {
             "an oversized reply must be refused by its size"
         );
         greeter.join().unwrap();
-    }
-
-    #[test]
-    fn pam_codes_become_short_messages() {
-        assert_eq!(
-            friendly_error("pam_authenticate: AUTH_ERR"),
-            "Incorrect password"
-        );
-        assert_eq!(
-            friendly_error("pam_authenticate: USER_UNKNOWN"),
-            "Incorrect password"
-        );
-        assert_eq!(
-            friendly_error("pam_authenticate: MAXTRIES"),
-            "Too many failed attempts. Try again later."
-        );
-        assert_eq!(
-            friendly_error("pam_acct_mgmt: ACCT_EXPIRED"),
-            "This account has expired"
-        );
-        assert_eq!(
-            friendly_error("pam_acct_mgmt: NEW_AUTHTOK_REQD"),
-            "Your password has expired"
-        );
-        assert_eq!(friendly_error("pam_authenticate: WEIRD"), "Sign-in failed");
-        assert_eq!(friendly_error("bad password"), "bad password");
-        assert_eq!(
-            friendly_error("session already started: yes"),
-            "session already started: yes"
-        );
     }
 
     #[test]

@@ -1,0 +1,4 @@
+mode = "login"
+commands = ["user 1", "press enter", "user 0"]
+expect_mode = "Login"
+expect_login = "offered"

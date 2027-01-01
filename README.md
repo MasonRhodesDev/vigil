@@ -41,7 +41,7 @@ can be run alone.
 
 | What is attacked | Run it |
 |---|---|
-| `AuthMachine` against a scripted greetd, by generated message and input sequences | `cargo test -p vigil-auth --test attack` |
+| The greeter's sign-in (`GreetFlow` and `AuthMachine`) against a scripted greetd, by generated message and input sequences | `cargo test -p vigil-auth --test attack` |
 | The greetd reply decoder, the state file, the config overlay, the keyboard state and the theme loader, by fuzzing | `fuzz/run.sh 300` |
 | The PAM conversation callback, by a hostile module under AddressSanitizer | `RUSTFLAGS=-Zsanitizer=address cargo +nightly test -p vigil-pam --target x86_64-unknown-linux-gnu` |
 | The pure Rust half of `vigil-pam`, under Miri | `MIRIFLAGS=-Zmiri-disable-isolation cargo +nightly miri test -p vigil-pam` |
@@ -49,7 +49,7 @@ can be run alone.
 | A logind Unlock root did not ask for: the owner's own, and root tokens that the user owns, that are stale, name another session or boot, are symlinks, or sit in a directory others can write | `cargo test -p vigil-lock logind_forgery` |
 | The root token's contents and metadata, by generated owners, file kinds, modes and bytes | `cargo test -p vigil-auth --test attack` |
 
-`VIGIL_ATTACK_CASES` sets how many sequences the `AuthMachine` attack
+`VIGIL_ATTACK_CASES` sets how many sequences the sign-in attack
 generates per greetd model (default 1500). Each run draws a new seed and
 prints it first. `VIGIL_ATTACK_SEED=<seed>` with the same case count
 draws the same sequences again, so a red CI run replays locally. A
@@ -153,6 +153,20 @@ states, monitors and moments, and controls the injected warning clock. Its
 generated fake desktop is blurred only to preview the compositor-owned frost
 effect.
 
+The login runs the same `GreetFlow` as the greeter, against a scripted greetd in
+memory, so every step of a sign-in can be played without a greetd or a seat. A
+finished sign-in starts nothing and shows a banner instead. Its accounts are:
+
+| Account | Conversation |
+| --- | --- |
+| `alice` | Password `vigil` |
+| `bob` | A notice, then PIN `1234`, then code `42` |
+| `guest` | Asks nothing |
+| `offline` | greetd closes the connection |
+| Manual entry | Takes any name above. Every other name is refused after its password |
+
+`Broken session` in the session list is refused by the scripted greetd.
+
 The simulator shows several virtual monitors in its one window, so behaviour on
 mixed monitors can be reproduced without locking anything. Each monitor has its
 own size, scale and rotation and is drawn upright and scaled down to fit. With
@@ -180,7 +194,7 @@ vigil-sim warning --at-ms 3000 \
 
 `--at-ms` implies pause. F1/F2/F3 switch to login/lock/warning, Space pauses,
 Right advances a paused warning by one second, B toggles simulated compositor
-blur, and D opens the state drawer. The state file is rewritten only when its
+blur, and D opens the state drawer except in the login, where it types. The state file is rewritten only when its
 contents change, so a frozen simulator has no polling or write loop.
 The state file also has an `outputs` array with the connector, position, panel
 size, scene size, scale and transform of each connected monitor, and whether it
@@ -193,6 +207,10 @@ thread applies them:
 | --- | --- |
 | `state login\|lock\|warning` | Show a state from its start |
 | `lock --wait` | Show the lock, and reply only after its frame is presented, as the production readiness contract does |
+| `login listed\|name\|fixed\|paused\|unasked` | Show the login from its start with an account list, a bare name field, a fixed account, paused automatic login, or an account that is asked nothing |
+| `type TEXT`, `press enter\|escape\|tab` | Use the login's keyboard |
+| `user ROW`, `session ROW` | Pick an account or a session, counted from 0 |
+| `power reboot\|poweroff` | Record a power action, which does nothing to the host |
 | `restart`, `pause`, `pause toggle`, `resume`, `advance MS` | Control the warning clock |
 | `commit`, `cancel` | End the warning in a lock or in the session |
 | `goto frost\|hold\|wallpaper\|committing\|locked` | Restart the warning and pause it halfway through that part. `committing` holds the lock back until `resume`, `advance` or `commit` |
@@ -218,9 +236,9 @@ short theme animations to finish, so that every run draws the same frame:
 vigil-sim scenario tests/fixtures/sim/warning-commit.toml
 ```
 
-The JSON result includes final mode/phase, the `outputs` array, the event trace,
+The JSON result includes final mode/phase, the `login` state, the `outputs` array, the event trace,
 and a stable hash of the frame with every monitor in it. `export PATH.png` writes
-that frame. Optional `expect_mode` and `expect_phase` fields make a fixture fail fast
+that frame. Optional `expect_mode`, `expect_login` and `expect_phase` fields make a fixture fail fast
 when its contract changes.
 
 `vigil-lock --wait` detaches and returns success only after the compositor has
