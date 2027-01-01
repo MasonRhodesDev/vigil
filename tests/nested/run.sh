@@ -246,8 +246,9 @@ python3 "$REPO/tests/nested/check_trace.py" "$WORK/s10.trace" --expect locked --
 teardown_check S10
 pass "S10"
 
-echo "S11: typing into the lock writes nothing to the log"
-timeout 60 "$VLOCK" --config "$CFG" --no-warn 2>"$WORK/s11.log" &
+for detail in session frames; do
+echo "S11: typing into the lock writes nothing to the log at SPAN_LINES=$detail"
+timeout 60 env SPAN_LINES="$detail" "$VLOCK" --config "$CFG" --no-warn 2>"$WORK/s11.log" &
 A=$!
 i=0
 while ! grep -q 'session locked' "$WORK/s11.log" 2>/dev/null; do
@@ -270,7 +271,8 @@ kill -TERM "$LOCKER"
 wait $A && rc=0 || rc=$?
 [ "$rc" = 143 ] || fail "S11: expected exit 143 (128 + SIGTERM), got $rc"
 teardown_check S11
-pass "S11"
+pass "S11 $detail"
+done
 
 echo "S5: no capture global was bound in any scenario"
 for t in "$WORK"/s*.trace; do
