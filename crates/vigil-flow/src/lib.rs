@@ -4,8 +4,8 @@ use std::time::{Duration, Instant, SystemTime};
 
 pub mod greet;
 pub use greet::{
-    GreetCmd, GreetConfig, GreetEvent, GreetFlow, GreetOutcome, GreetPhase, GreetdReply,
-    SessionChoice, USERNAME_PROMPT,
+    GreetCmd, GreetConfig, GreetEvent, GreetFlow, GreetHost, GreetPhase, GreetStart, GreetdReply,
+    GreetdRequest, PASSWORD_PROMPT, Prompt, SessionChoice, USERNAME_PROMPT, UiCmd, friendly_error,
 };
 
 use vigil_config::{Lock, LockTransition};

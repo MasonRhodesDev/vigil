@@ -1,104 +1,156 @@
-use std::time::Duration;
+use std::collections::BTreeMap;
 
-use vigil_core::{PowerAction, Secret, UiMessage};
+use vigil_core::{AuthUi, PowerAction, Secret, UiMessage};
 
 use crate::Now;
 
-pub const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
-
 pub const USERNAME_PROMPT: &str = "Username";
+pub const PASSWORD_PROMPT: &str = "Password";
+
+pub fn friendly_error(description: &str) -> String {
+    let Some((call, code)) = description.split_once(": ") else {
+        return description.to_string();
+    };
+    if !call.starts_with("pam_") {
+        return description.to_string();
+    }
+    let text = match code.trim() {
+        "AUTH_ERR" | "USER_UNKNOWN" => "Incorrect password",
+        "MAXTRIES" => "Too many failed attempts. Try again later.",
+        "PERM_DENIED" => "Access denied",
+        "ACCT_EXPIRED" => "This account has expired",
+        "NEW_AUTHTOK_REQD" | "AUTHTOK_EXPIRED" => "Your password has expired",
+        "AUTHINFO_UNAVAIL" | "CRED_INSUFFICIENT" | "SERVICE_ERR" | "SYSTEM_ERR" => {
+            "Sign-in is unavailable right now"
+        }
+        _ => "Sign-in failed",
+    };
+    text.to_string()
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Prompt {
+    pub text: String,
+    pub secret: bool,
+}
+
+impl Prompt {
+    fn username() -> Self {
+        Self {
+            text: USERNAME_PROMPT.into(),
+            secret: false,
+        }
+    }
+
+    fn password() -> Self {
+        Self {
+            text: PASSWORD_PROMPT.into(),
+            secret: true,
+        }
+    }
+
+    pub fn is_plain_password(&self) -> bool {
+        let label = self
+            .text
+            .trim_end_matches(|c: char| c == ':' || c.is_whitespace());
+        self.secret && label == PASSWORD_PROMPT
+    }
+
+    fn is_the_question_under(&self, field: &Prompt) -> bool {
+        self == field || (*field == Prompt::password() && self.is_plain_password())
+    }
+
+    fn without_controls(&self) -> Self {
+        Self {
+            text: self
+                .text
+                .chars()
+                .map(|c| if c.is_control() { ' ' } else { c })
+                .collect(),
+            secret: self.secret,
+        }
+    }
+}
+
+#[derive(Debug, PartialEq)]
+pub enum GreetdRequest {
+    CreateSession(String),
+    Answer(Option<Secret>),
+    StartSession(SessionChoice),
+    CancelSession,
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum GreetdReply {
-    Prompt { text: String, secret: bool },
+    Question(Prompt),
     Info(String),
-    Notice(String),
+    Warning(String),
     Success,
-    Error { auth: bool, description: String },
+    Refused(String),
 }
 
-#[derive(PartialEq)]
+#[derive(Debug, PartialEq)]
 pub enum GreetEvent {
     Ui(UiMessage),
-    GreetdReply(GreetdReply),
+    Greetd(GreetdReply),
     GreetdLost(String),
-    Tick,
 }
 
-#[derive(PartialEq)]
-pub enum GreetCmd {
-    ShowPrompt { text: String, secret: bool },
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum UiCmd {
+    ShowPrompt(Prompt),
     ShowInfo(String),
     ShowError(String),
     SetBusy(bool),
-    CreateSession(String),
-    PostResponse(Option<Secret>),
-    StartSession { cmd: Vec<String>, env: Vec<String> },
-    CancelSession,
+    ResetInput,
+}
+
+impl UiCmd {
+    pub fn show(&self, ui: &mut dyn AuthUi) {
+        match self {
+            Self::ShowPrompt(prompt) => ui.show_prompt(&prompt.text, prompt.secret),
+            Self::ShowInfo(text) => ui.show_info(text),
+            Self::ShowError(text) => ui.show_error(text),
+            Self::SetBusy(busy) => ui.set_busy(*busy),
+            Self::ResetInput => ui.reset_input(),
+        }
+    }
+}
+
+#[derive(Debug, PartialEq)]
+pub enum GreetCmd {
+    Ui(UiCmd),
+    Greetd(GreetdRequest),
     SelectedUser { index: usize, user: Option<String> },
     SelectedSession(usize),
     Power(PowerAction),
-    Exit(GreetOutcome),
+    Journal(String),
+    Failed(String),
+    SignedIn { automatic: bool },
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum GreetOutcome {
-    Started,
-    Fatal(String),
-}
+pub trait GreetHost {
+    fn step(&mut self, event: GreetEvent) -> Vec<GreetCmd>;
+    fn perform(&mut self, cmd: GreetCmd) -> Option<GreetEvent>;
 
-impl std::fmt::Debug for GreetEvent {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::Ui(UiMessage::Respond(_)) => f.write_str("Ui(Respond(<redacted>))"),
-            Self::Ui(message) => write!(f, "Ui({message:?})"),
-            Self::GreetdReply(reply) => write!(f, "GreetdReply({reply:?})"),
-            Self::Tick => f.write_str("Tick"),
-            Self::GreetdLost(error) => write!(f, "GreetdLost({error:?})"),
+    fn run(&mut self, mut cmds: Vec<GreetCmd>) {
+        loop {
+            let mut reply = None;
+            for cmd in cmds {
+                reply = self.perform(cmd).or(reply);
+            }
+            let Some(event) = reply else { return };
+            cmds = self.step(event);
         }
     }
-}
-
-impl std::fmt::Debug for GreetCmd {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::PostResponse(Some(_)) => f.write_str("PostResponse(<redacted>)"),
-            Self::PostResponse(None) => f.write_str("PostResponse(None)"),
-            Self::ShowPrompt { text, secret } => {
-                write!(f, "ShowPrompt {{ text: {text:?}, secret: {secret} }}")
-            }
-            Self::ShowInfo(text) => write!(f, "ShowInfo({text:?})"),
-            Self::ShowError(text) => write!(f, "ShowError({text:?})"),
-            Self::SetBusy(on) => write!(f, "SetBusy({on})"),
-            Self::CreateSession(user) => write!(f, "CreateSession({user:?})"),
-            Self::StartSession { cmd, env } => {
-                write!(f, "StartSession {{ cmd: {cmd:?}, env: {env:?} }}")
-            }
-            Self::CancelSession => f.write_str("CancelSession"),
-            Self::SelectedUser { index, user } => {
-                write!(f, "SelectedUser {{ index: {index}, user: {user:?} }}")
-            }
-            Self::SelectedSession(index) => write!(f, "SelectedSession({index})"),
-            Self::Power(action) => write!(f, "Power({action:?})"),
-            Self::Exit(outcome) => write!(f, "Exit({outcome:?})"),
-        }
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-enum Pending {
-    None,
-    Auth,
-    Start,
-    CancelThen(Option<String>),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum GreetPhase {
     Idle,
     AwaitingUser,
-    AwaitingPrompt,
-    Busy,
+    AwaitingCommit,
+    AwaitingPrompt { secret: bool },
     Complete,
 }
 
@@ -108,57 +160,125 @@ pub struct SessionChoice {
     pub env: Vec<String>,
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub enum GreetStart {
+    #[default]
+    NameStage,
+    Paused {
+        notice: String,
+    },
+    FixedUser(String),
+    Listed {
+        remembered: bool,
+    },
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct GreetConfig {
-    pub fixed_user: Option<String>,
+    pub start: GreetStart,
     pub users: Vec<Option<String>>,
     pub selected_user: usize,
+    pub default_user: Option<String>,
     pub sessions: Vec<SessionChoice>,
     pub selected_session: usize,
+    pub unprompted_user: Option<String>,
+    pub first_questions: BTreeMap<String, Prompt>,
+}
+
+struct Submitted {
+    text: Secret,
+    field: Prompt,
+}
+
+enum Leaving {
+    ToRestart,
+    ToUser(Option<String>),
+}
+
+enum Pending {
+    Conversation {
+        submitted: Option<Submitted>,
+        unasked: bool,
+    },
+    Start {
+        unasked: bool,
+    },
+    Close(Leaving),
+    ClearFailure {
+        shown: String,
+    },
 }
 
 pub struct GreetFlow {
     phase: GreetPhase,
-    pending: Pending,
+    pending: Option<Pending>,
     user: Option<String>,
+    typed: bool,
     fixed_user: bool,
     default_user: Option<String>,
-    config: GreetConfig,
-    session: SessionChoice,
-    pending_error: Option<String>,
-    deadline: Option<Duration>,
-    wait: Option<Duration>,
+    users: Vec<Option<String>>,
+    selected_user: usize,
+    sessions: Vec<SessionChoice>,
+    selected_session: usize,
+    asked: bool,
+    spoke: bool,
+    touched: bool,
+    unprompted: Option<String>,
+    first_questions: BTreeMap<String, Prompt>,
+    last_stage: String,
+}
+
+fn ui(cmds: &mut Vec<GreetCmd>, cmd: UiCmd) {
+    cmds.push(GreetCmd::Ui(cmd));
+}
+
+fn journal(cmds: &mut Vec<GreetCmd>, line: String) {
+    cmds.push(GreetCmd::Journal(line));
 }
 
 impl GreetFlow {
-    pub fn new(now: Now, config: GreetConfig) -> (Self, Vec<GreetCmd>) {
-        let fixed = config.fixed_user.clone();
-        let default_user = config.users.get(config.selected_user).cloned().flatten();
-        let session = config
-            .sessions
-            .get(config.selected_session)
-            .cloned()
-            .unwrap_or_default();
+    pub fn new(config: GreetConfig) -> (Self, Vec<GreetCmd>) {
         let mut flow = Self {
             phase: GreetPhase::Idle,
-            pending: Pending::None,
+            pending: None,
             user: None,
-            fixed_user: fixed.is_some(),
-            default_user,
-            config,
-            session,
-            pending_error: None,
-            deadline: None,
-            wait: None,
+            typed: false,
+            fixed_user: false,
+            default_user: config.default_user,
+            users: config.users,
+            selected_user: config.selected_user,
+            sessions: config.sessions,
+            selected_session: config.selected_session,
+            asked: false,
+            spoke: false,
+            touched: false,
+            unprompted: config.unprompted_user,
+            first_questions: config.first_questions,
+            last_stage: String::new(),
         };
         let mut cmds = Vec::new();
-        match fixed {
-            Some(user) => flow.create_session(now, user, &mut cmds),
-            None => flow.prompt_username(&mut cmds),
+        match config.start {
+            GreetStart::NameStage => {
+                flow.journal_row(None, "no user list", &mut cmds);
+                flow.choose(None, false, &mut cmds);
+            }
+            GreetStart::Paused { notice } => {
+                flow.journal_row(None, "automatic login paused", &mut cmds);
+                flow.choose(None, false, &mut cmds);
+                ui(&mut cmds, UiCmd::ShowError(notice));
+            }
+            GreetStart::FixedUser(user) => {
+                flow.journal_row(Some(&user), "fixed", &mut cmds);
+                flow.fixed_user = true;
+                flow.choose(Some(user), false, &mut cmds);
+            }
+            GreetStart::Listed { remembered } => {
+                let user = flow.listed_user();
+                let why = if remembered { "remembered" } else { "default" };
+                flow.journal_row(user.as_deref(), why, &mut cmds);
+                flow.choose(user, false, &mut cmds);
+            }
         }
-        flow.wait = flow
-            .deadline
-            .map(|deadline| deadline.saturating_sub(now.elapsed));
         (flow, cmds)
     }
 
@@ -166,654 +286,1063 @@ impl GreetFlow {
         self.phase
     }
 
+    pub fn is_complete(&self) -> bool {
+        self.phase == GreetPhase::Complete
+    }
+
     pub fn user(&self) -> Option<&str> {
         self.user.as_deref()
     }
 
-    pub fn session(&self) -> &SessionChoice {
-        &self.session
+    pub fn typed_user(&self) -> bool {
+        self.typed
     }
 
-    pub fn next_wake(&self) -> Option<Duration> {
-        self.wait
+    pub fn spoke(&self) -> bool {
+        self.spoke
+    }
+
+    pub fn unprompted(&self) -> Option<&str> {
+        self.unprompted.as_deref()
+    }
+
+    pub fn first_question(&self) -> Option<&Prompt> {
+        self.first_questions.get(self.user.as_deref()?)
+    }
+
+    pub fn users(&self) -> &[Option<String>] {
+        &self.users
+    }
+
+    pub fn selected_user(&self) -> usize {
+        self.selected_user
+    }
+
+    pub fn selected_session(&self) -> usize {
+        self.selected_session
     }
 
     pub fn step(&mut self, now: Now, event: GreetEvent) -> Vec<GreetCmd> {
         let mut cmds = Vec::new();
-        if self.phase == GreetPhase::Complete {
-            return cmds;
-        }
         match event {
-            GreetEvent::Ui(message) => self.on_ui(now, message, &mut cmds),
-            GreetEvent::GreetdReply(reply) => {
-                self.deadline = None;
-                self.on_reply(now, reply, &mut cmds);
+            GreetEvent::Ui(message) => {
+                self.touched = true;
+                self.on_ui(message, &mut cmds);
+            }
+            GreetEvent::Greetd(reply) => {
+                if let Some(pending) = self.pending.take() {
+                    ui(&mut cmds, UiCmd::SetBusy(false));
+                    self.on_reply(now, pending, reply, &mut cmds);
+                }
             }
             GreetEvent::GreetdLost(error) => {
-                self.pending = Pending::None;
-                self.deadline = None;
-                cmds.push(GreetCmd::SetBusy(false));
-                cmds.push(GreetCmd::Exit(GreetOutcome::Fatal(error)));
-                self.phase = GreetPhase::Complete;
+                if let Some(pending) = self.pending.take() {
+                    ui(&mut cmds, UiCmd::SetBusy(false));
+                    self.on_lost(pending, error, &mut cmds);
+                }
             }
-            GreetEvent::Tick => {}
         }
-        if let Some(deadline) = self.deadline
-            && now.elapsed >= deadline
-        {
-            self.deadline = None;
-            self.pending = Pending::None;
-            cmds.push(GreetCmd::SetBusy(false));
-            cmds.push(GreetCmd::ShowError("greetd did not respond".into()));
-            self.recover(now, &mut cmds);
-        }
-        self.wait = self
-            .deadline
-            .map(|deadline| deadline.saturating_sub(now.elapsed));
         cmds
     }
 
-    fn on_ui(&mut self, now: Now, message: UiMessage, cmds: &mut Vec<GreetCmd>) {
+    fn on_ui(&mut self, message: UiMessage, cmds: &mut Vec<GreetCmd>) {
         match message {
-            UiMessage::Respond(text) => match self.phase {
-                GreetPhase::AwaitingUser => {
-                    #[expect(
-                        clippy::disallowed_methods,
-                        reason = "credential adapter: the username field shares Respond"
-                    )]
-                    let text = text.expose().trim().to_owned();
-                    let user = if text.is_empty() {
-                        self.default_user.clone()
-                    } else {
-                        Some(text)
-                    };
-                    match user {
-                        Some(user) => self.create_session(now, user, cmds),
-                        None => self.prompt_username(cmds),
-                    }
+            UiMessage::Power(action) => cmds.push(GreetCmd::Power(action)),
+            UiMessage::SelectSession(index) => {
+                if index < self.sessions.len() {
+                    self.selected_session = index;
+                    cmds.push(GreetCmd::SelectedSession(index));
                 }
-                GreetPhase::AwaitingPrompt => {
-                    self.pending = Pending::Auth;
-                    self.phase = GreetPhase::Busy;
-                    self.deadline = Some(now.elapsed.saturating_add(REQUEST_TIMEOUT));
-                    cmds.push(GreetCmd::SetBusy(true));
-                    cmds.push(GreetCmd::PostResponse(Some(text)));
-                }
-                _ => {}
-            },
+            }
+            _ if self.pending.is_some() => {}
+            UiMessage::Respond(text) => self.respond(text, cmds),
             UiMessage::Cancel => match self.phase {
-                GreetPhase::AwaitingPrompt => self.cancel_then(now, None, cmds),
-                GreetPhase::Idle => self.recover(now, cmds),
-                _ => {}
+                GreetPhase::AwaitingUser | GreetPhase::Complete => {}
+                _ => self.leave(Leaving::ToRestart, cmds),
             },
             UiMessage::SelectUser(index) => {
-                if self.fixed_user {
+                if index >= self.users.len() {
                     return;
                 }
-                let Some(user) = self.config.users.get(index).cloned() else {
+                self.show_row(index, "picker", cmds);
+                if self.is_complete() {
+                    cmds.push(GreetCmd::Failed("session has already started".into()));
                     return;
-                };
-                self.config.selected_user = index;
-                self.default_user = user.clone();
-                cmds.push(GreetCmd::SelectedUser {
-                    index,
-                    user: user.clone(),
-                });
-                match self.phase {
-                    GreetPhase::AwaitingPrompt | GreetPhase::Busy => {
-                        self.cancel_then(now, user, cmds)
-                    }
-                    _ => match user {
-                        Some(user) => self.create_session(now, user, cmds),
-                        None => self.prompt_username(cmds),
-                    },
                 }
+                self.fixed_user = false;
+                self.leave(Leaving::ToUser(self.listed_user()), cmds);
             }
-            UiMessage::SelectSession(index) => {
-                let Some(session) = self.config.sessions.get(index).cloned() else {
-                    return;
-                };
-                self.config.selected_session = index;
-                self.session = session;
-                cmds.push(GreetCmd::SelectedSession(index));
-            }
-            UiMessage::Power(action) => cmds.push(GreetCmd::Power(action)),
         }
     }
 
-    fn on_reply(&mut self, now: Now, reply: GreetdReply, cmds: &mut Vec<GreetCmd>) {
-        let pending = std::mem::replace(&mut self.pending, Pending::None);
+    fn respond(&mut self, text: Secret, cmds: &mut Vec<GreetCmd>) {
+        match self.phase {
+            GreetPhase::AwaitingUser => {
+                #[expect(
+                    clippy::disallowed_methods,
+                    reason = "credential adapter: the username field shares Respond"
+                )]
+                let name = text.expose().trim();
+                if name.is_empty() {
+                    self.choose(self.default_user.clone(), false, cmds);
+                } else {
+                    let typed = self.default_user.as_deref() != Some(name);
+                    self.choose(Some(name.to_owned()), typed, cmds);
+                }
+            }
+            GreetPhase::AwaitingCommit => {
+                let field = self.offered();
+                let submitted = (!text.is_empty()).then_some(Submitted { text, field });
+                self.open(submitted, false, cmds);
+            }
+            GreetPhase::AwaitingPrompt { secret: true } if text.is_empty() => {}
+            GreetPhase::AwaitingPrompt { .. } => self.answer(Some(text), None, false, cmds),
+            GreetPhase::Idle | GreetPhase::Complete => cmds.push(GreetCmd::Failed(
+                "no authentication prompt is pending".into(),
+            )),
+        }
+    }
+
+    fn on_reply(
+        &mut self,
+        now: Now,
+        pending: Pending,
+        reply: GreetdReply,
+        cmds: &mut Vec<GreetCmd>,
+    ) {
         match pending {
-            Pending::None => {}
-            Pending::CancelThen(user) => match user {
-                Some(user) => self.create_session(now, user, cmds),
-                None => self.recover(now, cmds),
-            },
-            Pending::Start => match reply {
+            Pending::Conversation { submitted, unasked } => {
+                self.converse(now, reply, submitted, unasked, cmds)
+            }
+            Pending::Start { unasked } => match reply {
                 GreetdReply::Success => {
+                    journal(
+                        cmds,
+                        format!(
+                            "[t+{}ms] auth: start_session accepted",
+                            now.elapsed.as_millis()
+                        ),
+                    );
                     self.phase = GreetPhase::Complete;
-                    cmds.push(GreetCmd::SetBusy(false));
-                    cmds.push(GreetCmd::Exit(GreetOutcome::Started));
-                }
-                GreetdReply::Error { description, .. } => {
-                    cmds.push(GreetCmd::SetBusy(false));
-                    cmds.push(GreetCmd::ShowError(description));
-                    self.recover(now, cmds);
-                }
-                _ => {
-                    cmds.push(GreetCmd::SetBusy(false));
-                    cmds.push(GreetCmd::Exit(GreetOutcome::Fatal(
-                        "greetd returned an authentication message after start_session".into(),
-                    )));
-                    self.phase = GreetPhase::Complete;
-                }
-            },
-            Pending::Auth => match reply {
-                GreetdReply::Prompt { text, secret } => {
-                    cmds.push(GreetCmd::SetBusy(false));
-                    cmds.push(GreetCmd::ShowPrompt { text, secret });
-                    if let Some(error) = self.pending_error.take() {
-                        cmds.push(GreetCmd::ShowError(error));
-                    }
-                    self.phase = GreetPhase::AwaitingPrompt;
-                }
-                GreetdReply::Info(text) => {
-                    cmds.push(GreetCmd::ShowInfo(text));
-                    self.pending = Pending::Auth;
-                    self.deadline = Some(now.elapsed.saturating_add(REQUEST_TIMEOUT));
-                    cmds.push(GreetCmd::PostResponse(None));
-                }
-                GreetdReply::Notice(text) => {
-                    cmds.push(GreetCmd::ShowError(text));
-                    self.pending = Pending::Auth;
-                    self.deadline = Some(now.elapsed.saturating_add(REQUEST_TIMEOUT));
-                    cmds.push(GreetCmd::PostResponse(None));
-                }
-                GreetdReply::Success => {
-                    self.pending = Pending::Start;
-                    self.deadline = Some(now.elapsed.saturating_add(REQUEST_TIMEOUT));
-                    cmds.push(GreetCmd::StartSession {
-                        cmd: self.session.cmd.clone(),
-                        env: self.session.env.clone(),
+                    cmds.push(GreetCmd::SignedIn {
+                        automatic: !self.touched,
                     });
                 }
-                GreetdReply::Error { auth, description } => {
-                    cmds.push(GreetCmd::ShowError(description.clone()));
-                    if !auth {
-                        self.recover(now, cmds);
-                        return;
-                    }
-                    self.pending_error = Some(description);
-                    let user = self.user.clone();
-                    self.cancel_then(now, user, cmds);
+                GreetdReply::Refused(description) => self.fail(&description, cmds),
+                GreetdReply::Question(_) | GreetdReply::Info(_) | GreetdReply::Warning(_) => {
+                    self.break_off(
+                        unasked,
+                        "greetd returned an authentication message after start_session".into(),
+                        cmds,
+                    );
                 }
             },
+            Pending::Close(leaving) => {
+                self.phase = GreetPhase::Idle;
+                match reply {
+                    GreetdReply::Success => {}
+                    GreetdReply::Refused(description) => journal(
+                        cmds,
+                        format!(
+                            "auth: greetd refused the cancel: {}",
+                            self.journaled(&description)
+                        ),
+                    ),
+                    GreetdReply::Question(_) | GreetdReply::Info(_) | GreetdReply::Warning(_) => {
+                        cmds.push(GreetCmd::Failed(
+                            "greetd returned an authentication message after cancellation".into(),
+                        ));
+                        return;
+                    }
+                }
+                self.arrive(leaving, cmds);
+            }
+            Pending::ClearFailure { shown } => self.offer_again(shown, cmds),
         }
     }
 
-    fn cancel_then(&mut self, now: Now, user: Option<String>, cmds: &mut Vec<GreetCmd>) {
-        let user = user.or_else(|| self.fixed_user.then(|| self.user.clone()).flatten());
-        cmds.push(GreetCmd::CancelSession);
-        self.pending = Pending::CancelThen(user);
-        self.phase = GreetPhase::Busy;
-        self.deadline = Some(now.elapsed.saturating_add(REQUEST_TIMEOUT));
-    }
-
-    fn recover(&mut self, now: Now, cmds: &mut Vec<GreetCmd>) {
-        match (self.fixed_user, self.user.clone()) {
-            (true, Some(user)) => self.create_session(now, user, cmds),
-            _ => self.prompt_username(cmds),
+    fn on_lost(&mut self, pending: Pending, error: String, cmds: &mut Vec<GreetCmd>) {
+        match pending {
+            Pending::Conversation { unasked, .. } | Pending::Start { unasked } => {
+                self.break_off(unasked, error, cmds)
+            }
+            Pending::Close(_) => cmds.push(GreetCmd::Failed(error)),
+            Pending::ClearFailure { shown } => self.offer_again(shown, cmds),
         }
     }
 
-    fn create_session(&mut self, now: Now, user: String, cmds: &mut Vec<GreetCmd>) {
-        self.user = Some(user.clone());
-        self.pending = Pending::Auth;
-        self.phase = GreetPhase::Busy;
-        self.deadline = Some(now.elapsed.saturating_add(REQUEST_TIMEOUT));
-        cmds.push(GreetCmd::SetBusy(true));
-        cmds.push(GreetCmd::CreateSession(user));
+    fn break_off(&mut self, unasked: bool, error: String, cmds: &mut Vec<GreetCmd>) {
+        if unasked {
+            self.offer(cmds);
+        }
+        cmds.push(GreetCmd::Failed(error));
+    }
+
+    fn converse(
+        &mut self,
+        now: Now,
+        reply: GreetdReply,
+        submitted: Option<Submitted>,
+        unasked: bool,
+        cmds: &mut Vec<GreetCmd>,
+    ) {
+        match reply {
+            GreetdReply::Question(prompt) => {
+                if !std::mem::replace(&mut self.asked, true)
+                    && let Some(user) = self.user.clone()
+                {
+                    self.first_questions.insert(user, prompt.clone());
+                }
+                self.heard(cmds);
+                match submitted {
+                    Some(submitted) if prompt.is_the_question_under(&submitted.field) => {
+                        self.answer(Some(submitted.text), None, unasked, cmds);
+                        return;
+                    }
+                    Some(_) => {
+                        journal(
+                            cmds,
+                            format!(
+                                "auth withheld user={}; the first question is not the one the field showed",
+                                self.logged_user()
+                            ),
+                        );
+                        ui(cmds, UiCmd::ResetInput);
+                    }
+                    None => {}
+                }
+                ui(cmds, UiCmd::ShowPrompt(prompt.clone()));
+                self.phase = GreetPhase::AwaitingPrompt {
+                    secret: prompt.secret,
+                };
+                self.journal_stage(&prompt, false, cmds);
+            }
+            GreetdReply::Info(text) => {
+                self.heard(cmds);
+                ui(cmds, UiCmd::ShowInfo(text));
+                self.answer(None, submitted, unasked, cmds);
+            }
+            GreetdReply::Warning(text) => {
+                self.heard(cmds);
+                ui(cmds, UiCmd::ShowError(text));
+                self.answer(None, submitted, unasked, cmds);
+            }
+            GreetdReply::Success => {
+                journal(
+                    cmds,
+                    format!(
+                        "[t+{}ms] auth: greetd accepted the credentials, sending start_session",
+                        now.elapsed.as_millis()
+                    ),
+                );
+                let session = self
+                    .sessions
+                    .get(self.selected_session)
+                    .cloned()
+                    .unwrap_or_default();
+                self.ask(
+                    GreetdRequest::StartSession(session),
+                    Pending::Start { unasked },
+                    cmds,
+                );
+            }
+            GreetdReply::Refused(description) => self.fail(&description, cmds),
+        }
+    }
+
+    fn ask(&mut self, request: GreetdRequest, pending: Pending, cmds: &mut Vec<GreetCmd>) {
+        self.pending = Some(pending);
+        ui(cmds, UiCmd::SetBusy(true));
+        cmds.push(GreetCmd::Greetd(request));
+    }
+
+    fn answer(
+        &mut self,
+        text: Option<Secret>,
+        submitted: Option<Submitted>,
+        unasked: bool,
+        cmds: &mut Vec<GreetCmd>,
+    ) {
+        self.ask(
+            GreetdRequest::Answer(text),
+            Pending::Conversation { submitted, unasked },
+            cmds,
+        );
+    }
+
+    fn open(&mut self, submitted: Option<Submitted>, unasked: bool, cmds: &mut Vec<GreetCmd>) {
+        let Some(user) = self.user.clone() else {
+            self.prompt_username(cmds);
+            return;
+        };
+        journal(cmds, format!("auth open user={}", self.logged_user()));
+        self.asked = false;
+        self.spoke = false;
+        self.ask(
+            GreetdRequest::CreateSession(user),
+            Pending::Conversation { submitted, unasked },
+            cmds,
+        );
+    }
+
+    fn leave(&mut self, leaving: Leaving, cmds: &mut Vec<GreetCmd>) {
+        if !matches!(self.phase, GreetPhase::AwaitingPrompt { .. }) {
+            self.arrive(leaving, cmds);
+            return;
+        }
+        journal(
+            cmds,
+            format!("auth close user={} unanswered", self.logged_user()),
+        );
+        self.ask(GreetdRequest::CancelSession, Pending::Close(leaving), cmds);
+    }
+
+    fn arrive(&mut self, leaving: Leaving, cmds: &mut Vec<GreetCmd>) {
+        match leaving {
+            Leaving::ToUser(user) => self.choose(user, false, cmds),
+            Leaving::ToRestart if self.fixed_user => {
+                journal(
+                    cmds,
+                    format!("auth cancel -> restart user={}", self.logged_user()),
+                );
+                self.offer(cmds);
+            }
+            Leaving::ToRestart => {
+                journal(cmds, "auth cancel -> username".into());
+                self.prompt_username(cmds);
+                if let Some(row) = self.users.iter().position(Option::is_none)
+                    && row != self.selected_user
+                {
+                    self.show_row(row, "cancel", cmds);
+                }
+            }
+        }
+    }
+
+    fn choose(&mut self, user: Option<String>, typed: bool, cmds: &mut Vec<GreetCmd>) {
+        let Some(user) = user else {
+            self.prompt_username(cmds);
+            return;
+        };
+        let unasked = self.unprompted.as_ref() == Some(&user);
+        self.user = Some(user);
+        self.typed = typed;
+        if unasked {
+            journal(cmds, format!("auth unasked user={}", self.logged_user()));
+            ui(cmds, UiCmd::ResetInput);
+            self.open(None, true, cmds);
+        } else {
+            self.offer(cmds);
+        }
     }
 
     fn prompt_username(&mut self, cmds: &mut Vec<GreetCmd>) {
         self.user = None;
-        self.pending = Pending::None;
-        self.phase = GreetPhase::AwaitingUser;
-        cmds.push(GreetCmd::SetBusy(false));
-        cmds.push(GreetCmd::ShowPrompt {
-            text: USERNAME_PROMPT.into(),
-            secret: false,
-        });
+        self.typed = false;
+        self.show_field(Prompt::username(), GreetPhase::AwaitingUser, cmds);
+    }
+
+    fn offered(&self) -> Prompt {
+        self.first_question()
+            .cloned()
+            .unwrap_or_else(Prompt::password)
+    }
+
+    fn offer(&mut self, cmds: &mut Vec<GreetCmd>) {
+        self.show_field(self.offered(), GreetPhase::AwaitingCommit, cmds);
+    }
+
+    fn offer_again(&mut self, shown: String, cmds: &mut Vec<GreetCmd>) {
+        self.offer(cmds);
+        ui(cmds, UiCmd::ShowError(shown));
+    }
+
+    fn show_field(&mut self, prompt: Prompt, phase: GreetPhase, cmds: &mut Vec<GreetCmd>) {
+        ui(cmds, UiCmd::ResetInput);
+        ui(cmds, UiCmd::ShowPrompt(prompt.without_controls()));
+        self.phase = phase;
+        self.journal_stage(&prompt, true, cmds);
+    }
+
+    fn fail(&mut self, description: &str, cmds: &mut Vec<GreetCmd>) {
+        self.stop_opening_unasked("sign-in failed for", cmds);
+        self.last_stage.clear();
+        let shown = friendly_error(description);
+        journal(
+            cmds,
+            format!("auth: greetd error: {}", self.journaled(description)),
+        );
+        ui(cmds, UiCmd::ShowError(shown.clone()));
+        self.ask(
+            GreetdRequest::CancelSession,
+            Pending::ClearFailure { shown },
+            cmds,
+        );
+    }
+
+    fn heard(&mut self, cmds: &mut Vec<GreetCmd>) {
+        self.spoke = true;
+        self.stop_opening_unasked("PAM spoke to", cmds);
+    }
+
+    fn stop_opening_unasked(&mut self, why: &str, cmds: &mut Vec<GreetCmd>) {
+        if self.unprompted.is_some() && self.unprompted == self.user {
+            journal(
+                cmds,
+                format!(
+                    "auth: {why} user={}; no longer opening unasked",
+                    self.logged_user()
+                ),
+            );
+            self.unprompted = None;
+        }
+    }
+
+    fn listed_user(&self) -> Option<String> {
+        self.users.get(self.selected_user).cloned().flatten()
+    }
+
+    fn show_row(&mut self, index: usize, why: &str, cmds: &mut Vec<GreetCmd>) {
+        self.selected_user = index;
+        let user = self.listed_user();
+        self.journal_row(user.as_deref(), why, cmds);
+        self.default_user.clone_from(&user);
+        cmds.push(GreetCmd::SelectedUser { index, user });
+    }
+
+    fn journal_row(&self, user: Option<&str>, why: &str, cmds: &mut Vec<GreetCmd>) {
+        journal(
+            cmds,
+            format!(
+                "user -> {} ({why}), list={}",
+                user.unwrap_or("<other>"),
+                self.users.len()
+            ),
+        );
+    }
+
+    fn logged_user(&self) -> &str {
+        match &self.user {
+            Some(_) if self.typed => "<typed>",
+            Some(user) => user,
+            None => "<none>",
+        }
+    }
+
+    fn journal_stage(&mut self, prompt: &Prompt, local: bool, cmds: &mut Vec<GreetCmd>) {
+        let kind = if prompt.secret { "secret" } else { "visible" };
+        let origin = if local { " local" } else { "" };
+        let user = self.logged_user();
+        let stage = format!("user={user} prompt={:?} {kind}{origin}", prompt.text);
+        if stage == self.last_stage {
+            return;
+        }
+        let own = prompt.text == USERNAME_PROMPT || prompt.text == PASSWORD_PROMPT;
+        let line = if self.typed && !own {
+            format!("auth stage user={user} prompt=<hidden> {kind}{origin}")
+        } else {
+            format!("auth stage {stage}")
+        };
+        self.last_stage = stage;
+        journal(cmds, line);
+    }
+
+    fn journaled(&self, text: &str) -> String {
+        match &self.user {
+            Some(name) if self.typed && text.contains(name.as_str()) => "<hidden>".to_owned(),
+            _ => format!("{text:?}"),
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use std::time::Duration;
+
     use super::*;
 
-    fn hyprland() -> SessionChoice {
+    const ALICE: usize = 0;
+    const GUEST: usize = 1;
+    const MANUAL: usize = 2;
+
+    fn session(name: &str) -> SessionChoice {
         SessionChoice {
-            cmd: vec!["Hyprland".into()],
-            env: vec!["XDG_SESSION_TYPE=wayland".into()],
+            cmd: vec![name.into()],
+            env: vec![format!("XDG_CURRENT_DESKTOP={name}")],
         }
     }
 
-    fn sway() -> SessionChoice {
-        SessionChoice {
-            cmd: vec!["sway".into()],
-            env: vec![],
-        }
-    }
-
-    fn config() -> GreetConfig {
+    fn listed() -> GreetConfig {
         GreetConfig {
-            fixed_user: None,
+            start: GreetStart::Listed { remembered: false },
             users: vec![Some("alice".into()), Some("guest".into()), None],
-            selected_user: 0,
-            sessions: vec![hyprland(), sway()],
-            selected_session: 0,
+            default_user: Some("alice".into()),
+            sessions: vec![session("Hyprland"), session("sway")],
+            ..GreetConfig::default()
         }
     }
 
-    fn kiosk() -> GreetConfig {
+    fn fixed() -> GreetConfig {
         GreetConfig {
-            fixed_user: Some("kiosk".into()),
-            ..config()
+            start: GreetStart::FixedUser("kiosk".into()),
+            sessions: vec![session("Hyprland")],
+            ..GreetConfig::default()
         }
     }
 
-    fn has(cmds: &[GreetCmd], wanted: &GreetCmd) -> bool {
-        cmds.contains(wanted)
+    fn name_stage() -> GreetConfig {
+        GreetConfig {
+            sessions: vec![session("Hyprland")],
+            ..GreetConfig::default()
+        }
     }
 
-    fn at(ms: u64) -> Now {
-        Now::at(Duration::from_millis(ms))
+    struct Rig {
+        flow: GreetFlow,
+        clock: Duration,
+        cmds: Vec<GreetCmd>,
     }
 
-    fn err(auth: bool, description: &str) -> GreetEvent {
-        GreetEvent::GreetdReply(GreetdReply::Error {
-            auth,
-            description: description.into(),
-        })
+    impl Rig {
+        fn new(config: GreetConfig) -> Self {
+            let (flow, cmds) = GreetFlow::new(config);
+            Self {
+                flow,
+                clock: Duration::ZERO,
+                cmds,
+            }
+        }
+
+        fn at_question(config: GreetConfig) -> Self {
+            let mut rig = Self::new(config);
+            rig.submit("");
+            rig.reply(question("Password:", true));
+            assert_eq!(
+                rig.flow.phase(),
+                GreetPhase::AwaitingPrompt { secret: true }
+            );
+            rig
+        }
+
+        fn step(&mut self, event: GreetEvent) {
+            self.cmds = self.flow.step(Now::at(self.clock), event);
+        }
+
+        fn ui(&mut self, message: UiMessage) {
+            self.step(GreetEvent::Ui(message));
+        }
+
+        fn submit(&mut self, text: &str) {
+            self.ui(UiMessage::Respond(text.into()));
+        }
+
+        fn reply(&mut self, reply: GreetdReply) {
+            self.step(GreetEvent::Greetd(reply));
+        }
+
+        fn request(&self) -> Option<&GreetdRequest> {
+            let mut requests = self.cmds.iter().filter_map(|cmd| match cmd {
+                GreetCmd::Greetd(request) => Some(request),
+                _ => None,
+            });
+            let request = requests.next();
+            assert!(requests.next().is_none(), "two requests in one step");
+            request
+        }
+
+        fn shown(&self) -> Vec<UiCmd> {
+            self.cmds
+                .iter()
+                .filter_map(|cmd| match cmd {
+                    GreetCmd::Ui(UiCmd::SetBusy(_) | UiCmd::ResetInput) => None,
+                    GreetCmd::Ui(cmd) => Some(cmd.clone()),
+                    _ => None,
+                })
+                .collect()
+        }
+
+        fn journal(&self) -> Vec<&str> {
+            self.cmds
+                .iter()
+                .filter_map(|cmd| match cmd {
+                    GreetCmd::Journal(line) => Some(line.as_str()),
+                    _ => None,
+                })
+                .collect()
+        }
+
+        fn signed_in(&self) -> bool {
+            self.cmds
+                .iter()
+                .any(|cmd| matches!(cmd, GreetCmd::SignedIn { .. }))
+        }
     }
 
-    fn prompt(text: &str, secret: bool) -> GreetEvent {
-        GreetEvent::GreetdReply(GreetdReply::Prompt {
+    fn question(text: &str, secret: bool) -> GreetdReply {
+        GreetdReply::Question(Prompt {
             text: text.into(),
             secret,
         })
     }
 
-    fn respond(text: &str) -> GreetEvent {
-        GreetEvent::Ui(UiMessage::Respond(text.into()))
+    fn refused() -> GreetdReply {
+        GreetdReply::Refused("pam_authenticate: AUTH_ERR".into())
     }
 
-    fn ok() -> GreetEvent {
-        GreetEvent::GreetdReply(GreetdReply::Success)
+    fn prompt(text: &str, secret: bool) -> UiCmd {
+        UiCmd::ShowPrompt(Prompt {
+            text: text.into(),
+            secret,
+        })
     }
 
-    fn at_prompt(config: GreetConfig) -> GreetFlow {
-        let fixed = config.fixed_user.is_some();
-        let (mut flow, _) = GreetFlow::new(at(0), config);
-        if !fixed {
-            flow.step(at(0), respond("alice"));
+    fn create(user: &str) -> GreetdRequest {
+        GreetdRequest::CreateSession(user.into())
+    }
+
+    fn answer(text: &str) -> GreetdRequest {
+        GreetdRequest::Answer(Some(text.into()))
+    }
+
+    #[test]
+    fn a_typed_name_and_password_sign_in() {
+        let mut rig = Rig::new(name_stage());
+        assert_eq!(rig.flow.phase(), GreetPhase::AwaitingUser);
+        assert_eq!(rig.shown(), [prompt(USERNAME_PROMPT, false)]);
+        assert_eq!(rig.request(), None);
+
+        rig.submit(" bob ");
+        assert_eq!(rig.flow.user(), Some("bob"));
+        assert_eq!(rig.shown(), [prompt(PASSWORD_PROMPT, true)]);
+        assert_eq!(rig.request(), None, "nothing opens before a password");
+
+        rig.submit("hunter2");
+        assert_eq!(rig.request(), Some(&create("bob")));
+        rig.reply(question("Password:", true));
+        assert_eq!(rig.request(), Some(&answer("hunter2")));
+        rig.reply(GreetdReply::Success);
+        assert_eq!(
+            rig.request(),
+            Some(&GreetdRequest::StartSession(session("Hyprland")))
+        );
+        assert!(!rig.signed_in(), "start_session is not accepted yet");
+        rig.reply(GreetdReply::Success);
+        assert!(rig.cmds.contains(&GreetCmd::SignedIn { automatic: false }));
+        assert!(rig.flow.is_complete());
+    }
+
+    #[test]
+    fn an_empty_name_takes_the_default_user_or_asks_again() {
+        let mut rig = Rig::new(name_stage());
+        rig.submit("  ");
+        assert_eq!(rig.flow.phase(), GreetPhase::AwaitingUser);
+        let mut rig = Rig::new(GreetConfig {
+            default_user: Some("alice".into()),
+            ..name_stage()
+        });
+        rig.submit("");
+        assert_eq!(rig.flow.user(), Some("alice"));
+        assert!(!rig.flow.typed_user());
+    }
+
+    #[test]
+    fn the_manual_entry_row_asks_for_a_name() {
+        let mut rig = Rig::new(listed());
+        assert_eq!(rig.flow.user(), Some("alice"));
+        rig.ui(UiMessage::SelectUser(MANUAL));
+        assert!(rig.cmds.contains(&GreetCmd::SelectedUser {
+            index: MANUAL,
+            user: None
+        }));
+        assert_eq!(rig.flow.phase(), GreetPhase::AwaitingUser);
+        rig.submit("");
+        assert_eq!(
+            rig.flow.phase(),
+            GreetPhase::AwaitingUser,
+            "the row left the previous user as the default"
+        );
+    }
+
+    #[test]
+    fn switching_account_closes_the_open_question_first() {
+        let mut rig = Rig::at_question(listed());
+        rig.ui(UiMessage::SelectUser(GUEST));
+        assert!(rig.cmds.contains(&GreetCmd::SelectedUser {
+            index: GUEST,
+            user: Some("guest".into())
+        }));
+        assert_eq!(rig.request(), Some(&GreetdRequest::CancelSession));
+        assert_eq!(rig.flow.user(), Some("alice"));
+        rig.reply(GreetdReply::Success);
+        assert_eq!(rig.flow.user(), Some("guest"));
+        assert_eq!(rig.shown(), [prompt(PASSWORD_PROMPT, true)]);
+        assert_eq!(rig.request(), None);
+    }
+
+    #[test]
+    fn a_row_outside_the_list_changes_nothing() {
+        let mut rig = Rig::new(listed());
+        rig.ui(UiMessage::SelectUser(3));
+        assert_eq!(rig.cmds, []);
+        rig.ui(UiMessage::SelectSession(2));
+        assert_eq!(rig.cmds, []);
+        assert_eq!(
+            (rig.flow.selected_user(), rig.flow.selected_session()),
+            (ALICE, 0)
+        );
+    }
+
+    #[test]
+    fn a_wrong_password_shows_why_and_the_next_one_signs_in() {
+        let mut rig = Rig::at_question(listed());
+        rig.submit("wrong");
+        rig.reply(refused());
+        let error = UiCmd::ShowError("Incorrect password".into());
+        assert_eq!(rig.shown(), std::slice::from_ref(&error));
+        assert_eq!(rig.request(), Some(&GreetdRequest::CancelSession));
+        rig.reply(GreetdReply::Success);
+        assert_eq!(rig.shown(), [prompt("Password:", true), error]);
+        assert_eq!(rig.request(), None, "a refusal reopens nothing by itself");
+
+        rig.submit("right");
+        assert_eq!(rig.request(), Some(&create("alice")));
+        rig.reply(question("Password:", true));
+        assert_eq!(rig.request(), Some(&answer("right")));
+        rig.reply(GreetdReply::Success);
+        rig.reply(GreetdReply::Success);
+        assert!(rig.signed_in());
+    }
+
+    #[test]
+    fn a_refused_start_session_leaves_the_field_up() {
+        let mut rig = Rig::at_question(listed());
+        rig.submit("right");
+        rig.reply(GreetdReply::Success);
+        rig.reply(GreetdReply::Refused("no such session".into()));
+        assert!(!rig.signed_in());
+        rig.reply(GreetdReply::Success);
+        assert_eq!(
+            rig.shown(),
+            [
+                prompt("Password:", true),
+                UiCmd::ShowError("no such session".into())
+            ]
+        );
+        assert_eq!(rig.flow.phase(), GreetPhase::AwaitingCommit);
+    }
+
+    #[test]
+    fn the_picked_session_is_the_one_started() {
+        let mut rig = Rig::at_question(listed());
+        rig.ui(UiMessage::SelectSession(1));
+        assert_eq!(rig.cmds, [GreetCmd::SelectedSession(1)]);
+        rig.submit("right");
+        rig.reply(GreetdReply::Success);
+        assert_eq!(
+            rig.request(),
+            Some(&GreetdRequest::StartSession(session("sway")))
+        );
+    }
+
+    #[test]
+    fn power_passes_through_at_every_stage() {
+        let power = || UiMessage::Power(PowerAction::Poweroff);
+        let mut asked = Rig::at_question(listed());
+        let mut waiting = Rig::new(listed());
+        waiting.submit("hunter2");
+        for rig in [&mut Rig::new(name_stage()), &mut asked, &mut waiting] {
+            let phase = rig.flow.phase();
+            rig.ui(power());
+            assert_eq!(rig.cmds, [GreetCmd::Power(PowerAction::Poweroff)]);
+            assert_eq!(rig.flow.phase(), phase);
         }
-        flow.step(at(0), prompt("Password:", true));
-        assert_eq!(flow.phase(), GreetPhase::AwaitingPrompt);
-        flow
     }
 
     #[test]
-    fn the_username_stage_precedes_greetd() {
-        let (mut flow, boot) = GreetFlow::new(
-            at(0),
-            GreetConfig {
-                users: vec![None],
-                ..config()
-            },
-        );
-        assert_eq!(flow.phase(), GreetPhase::AwaitingUser);
-        assert!(has(
-            &boot,
-            &GreetCmd::ShowPrompt {
-                text: USERNAME_PROMPT.into(),
-                secret: false
-            }
-        ));
-        assert!(!boot.iter().any(|c| matches!(c, GreetCmd::CreateSession(_))));
-        let cmds = flow.step(at(0), respond("alice"));
-        assert!(has(&cmds, &GreetCmd::CreateSession("alice".into())));
-        assert_eq!(flow.user(), Some("alice"));
-    }
-
-    #[test]
-    fn a_fixed_user_skips_the_username_stage_and_pins_the_picker() {
-        let (mut flow, boot) = GreetFlow::new(at(0), kiosk());
-        assert!(has(&boot, &GreetCmd::CreateSession("kiosk".into())));
-        assert!(
-            flow.step(at(0), GreetEvent::Ui(UiMessage::SelectUser(1)))
-                .is_empty()
-        );
-        assert_eq!(flow.user(), Some("kiosk"));
-    }
-
-    #[test]
-    fn an_empty_submission_takes_the_selected_account() {
-        let (mut flow, _) = GreetFlow::new(
-            at(0),
-            GreetConfig {
-                selected_user: 0,
-                ..config()
-            },
-        );
-        flow.step(at(0), GreetEvent::Ui(UiMessage::SelectUser(2)));
-        let (mut flow2, _) = GreetFlow::new(at(0), config());
-        let cmds = flow2.step(at(0), respond("   "));
-        assert!(has(&cmds, &GreetCmd::CreateSession("alice".into())));
-        let cmds = flow.step(at(0), respond(""));
-        assert!(!cmds.iter().any(|c| matches!(c, GreetCmd::CreateSession(_))));
-        assert_eq!(flow.phase(), GreetPhase::AwaitingUser);
-    }
-
-    #[test]
-    fn a_password_prompt_is_answered_and_starts_the_session() {
-        let mut flow = at_prompt(kiosk());
-        let cmds = flow.step(at(0), respond("hunter2"));
-        assert!(has(&cmds, &GreetCmd::PostResponse(Some("hunter2".into()))));
-        let cmds = flow.step(at(0), ok());
-        assert!(has(
-            &cmds,
-            &GreetCmd::StartSession {
-                cmd: vec!["Hyprland".into()],
-                env: vec!["XDG_SESSION_TYPE=wayland".into()],
-            }
-        ));
-        let cmds = flow.step(at(0), ok());
-        assert!(has(&cmds, &GreetCmd::Exit(GreetOutcome::Started)));
-        assert_eq!(flow.phase(), GreetPhase::Complete);
-    }
-
-    #[test]
-    fn cancel_waits_for_its_own_reply_before_reopening() {
-        let mut flow = at_prompt(kiosk());
-        let cmds = flow.step(at(0), GreetEvent::Ui(UiMessage::Cancel));
-        assert!(has(&cmds, &GreetCmd::CancelSession));
-        assert!(
-            !cmds.iter().any(|c| matches!(c, GreetCmd::CreateSession(_))),
-            "the reopen must wait for the cancel's reply: {cmds:?}"
-        );
-        let cmds = flow.step(at(0), ok());
-        assert!(
-            !cmds
-                .iter()
-                .any(|c| matches!(c, GreetCmd::StartSession { .. })),
-            "cancel ack started a session without authentication: {cmds:?}"
-        );
-        assert!(has(&cmds, &GreetCmd::CreateSession("kiosk".into())));
-    }
-
-    #[test]
-    fn cancel_returns_a_switchable_greeter_to_the_username_stage() {
-        let mut flow = at_prompt(config());
-        flow.step(at(0), GreetEvent::Ui(UiMessage::Cancel));
-        let cmds = flow.step(at(0), ok());
-        assert!(has(
-            &cmds,
-            &GreetCmd::ShowPrompt {
-                text: USERNAME_PROMPT.into(),
-                secret: false
-            }
-        ));
-        assert_eq!(flow.phase(), GreetPhase::AwaitingUser);
-    }
-
-    #[test]
-    fn a_failed_start_session_leaves_a_way_forward() {
-        let mut flow = at_prompt(config());
-        flow.step(at(0), respond("ok"));
-        flow.step(at(0), ok());
-        let cmds = flow.step(at(0), err(false, "no such session"));
-        assert!(has(&cmds, &GreetCmd::ShowError("no such session".into())));
-        assert!(!has(&cmds, &GreetCmd::Exit(GreetOutcome::Started)));
-        assert!(
-            cmds.iter()
-                .any(|c| matches!(c, GreetCmd::ShowPrompt { .. })),
-            "no way forward after a failed start: {cmds:?}"
-        );
-        assert_eq!(flow.phase(), GreetPhase::AwaitingUser);
-    }
-
-    #[test]
-    fn switching_account_abandons_the_old_conversation() {
-        let mut flow = at_prompt(config());
-        let cmds = flow.step(at(0), GreetEvent::Ui(UiMessage::SelectUser(1)));
-        assert!(has(
-            &cmds,
-            &GreetCmd::SelectedUser {
-                index: 1,
-                user: Some("guest".into())
-            }
-        ));
-        assert!(has(&cmds, &GreetCmd::CancelSession));
-        assert!(!cmds.iter().any(|c| matches!(c, GreetCmd::CreateSession(_))));
-        let cmds = flow.step(at(0), ok());
-        assert!(has(&cmds, &GreetCmd::CreateSession("guest".into())));
-        assert_eq!(flow.user(), Some("guest"));
-    }
-
-    #[test]
-    fn the_manual_entry_row_returns_to_the_username_stage() {
-        let mut flow = at_prompt(config());
-        let cmds = flow.step(at(0), GreetEvent::Ui(UiMessage::SelectUser(2)));
-        assert!(has(
-            &cmds,
-            &GreetCmd::SelectedUser {
-                index: 2,
+    fn escape_shows_the_manual_row_once() {
+        let mut rig = Rig::new(listed());
+        rig.ui(UiMessage::Cancel);
+        assert_eq!(rig.shown(), [prompt(USERNAME_PROMPT, false)]);
+        assert_eq!(
+            rig.cmds.last(),
+            Some(&GreetCmd::SelectedUser {
+                index: MANUAL,
                 user: None
-            }
-        ));
-        let cmds = flow.step(at(0), ok());
-        assert!(
-            cmds.iter()
-                .any(|c| matches!(c, GreetCmd::ShowPrompt { .. }))
-        );
-        assert_eq!(flow.phase(), GreetPhase::AwaitingUser);
-    }
-
-    #[test]
-    fn the_session_picker_changes_what_is_launched() {
-        let mut flow = at_prompt(kiosk());
-        let cmds = flow.step(at(0), GreetEvent::Ui(UiMessage::SelectSession(1)));
-        assert!(has(&cmds, &GreetCmd::SelectedSession(1)));
-        assert_eq!(flow.session(), &sway());
-        flow.step(at(0), respond("ok"));
-        let cmds = flow.step(at(0), ok());
-        assert!(
-            has(
-                &cmds,
-                &GreetCmd::StartSession {
-                    cmd: vec!["sway".into()],
-                    env: vec![],
-                }
-            ),
-            "the picked session must be the one launched: {cmds:?}"
-        );
-    }
-
-    #[test]
-    fn an_auth_failure_is_shown_now_and_again_after_the_new_prompt() {
-        let mut flow = at_prompt(kiosk());
-        flow.step(at(0), respond("wrong"));
-        let cmds = flow.step(at(0), err(true, "authentication failed"));
-        assert!(has(
-            &cmds,
-            &GreetCmd::ShowError("authentication failed".into())
-        ));
-        assert!(has(&cmds, &GreetCmd::CancelSession));
-
-        let cmds = flow.step(at(0), ok());
-        assert!(has(&cmds, &GreetCmd::CreateSession("kiosk".into())));
-        let cmds = flow.step(at(0), prompt("Password:", true));
-        let prompt_at = cmds
-            .iter()
-            .position(|c| matches!(c, GreetCmd::ShowPrompt { .. }));
-        let error_at = cmds
-            .iter()
-            .position(|c| matches!(c, GreetCmd::ShowError(_)));
-        assert!(prompt_at.is_some() && error_at.is_some(), "{cmds:?}");
-        assert!(
-            prompt_at < error_at,
-            "error must follow the prompt: {cmds:?}"
-        );
-    }
-
-    #[test]
-    fn info_and_notice_keep_the_conversation_moving() {
-        let (mut flow, _) = GreetFlow::new(at(0), kiosk());
-        let cmds = flow.step(
-            at(0),
-            GreetEvent::GreetdReply(GreetdReply::Info("hello".into())),
-        );
-        assert!(has(&cmds, &GreetCmd::ShowInfo("hello".into())));
-        assert!(has(&cmds, &GreetCmd::PostResponse(None)));
-        let cmds = flow.step(
-            at(0),
-            GreetEvent::GreetdReply(GreetdReply::Notice("beware".into())),
-        );
-        assert!(has(&cmds, &GreetCmd::ShowError("beware".into())));
-        assert!(has(&cmds, &GreetCmd::PostResponse(None)));
-    }
-
-    #[test]
-    fn an_auth_message_after_start_session_is_a_protocol_violation() {
-        let mut flow = at_prompt(kiosk());
-        flow.step(at(0), respond("ok"));
-        flow.step(at(0), ok());
-        let cmds = flow.step(at(0), prompt("Again:", true));
-        assert!(
-            cmds.iter()
-                .any(|c| matches!(c, GreetCmd::Exit(GreetOutcome::Fatal(_)))),
-            "{cmds:?}"
-        );
-        assert!(
-            !cmds
-                .iter()
-                .any(|c| matches!(c, GreetCmd::ShowPrompt { .. }))
-        );
-    }
-
-    #[test]
-    fn power_actions_pass_through_at_any_stage() {
-        let (mut flow, _) = GreetFlow::new(at(0), config());
-        let cmds = flow.step(
-            at(0),
-            GreetEvent::Ui(UiMessage::Power(PowerAction::Poweroff)),
-        );
-        assert!(has(&cmds, &GreetCmd::Power(PowerAction::Poweroff)));
-    }
-
-    #[test]
-    fn a_started_session_ignores_everything_after() {
-        let mut flow = at_prompt(kiosk());
-        flow.step(at(0), respond("ok"));
-        flow.step(at(0), ok());
-        flow.step(at(0), ok());
-        assert_eq!(flow.phase(), GreetPhase::Complete);
-        assert!(flow.step(at(0), respond("again")).is_empty());
-        assert!(
-            flow.step(at(0), GreetEvent::Ui(UiMessage::Cancel))
-                .is_empty()
-        );
-        assert!(flow.step(at(0), ok()).is_empty());
-    }
-
-    #[test]
-    fn a_lost_connection_is_terminal() {
-        let (mut flow, _) = GreetFlow::new(at(0), config());
-        let cmds = flow.step(at(0), GreetEvent::GreetdLost("broken pipe".into()));
-        assert!(has(&cmds, &GreetCmd::SetBusy(false)));
-        assert!(has(
-            &cmds,
-            &GreetCmd::Exit(GreetOutcome::Fatal("broken pipe".into()))
-        ));
-        assert_eq!(flow.phase(), GreetPhase::Complete);
-        assert!(flow.step(at(0), respond("alice")).is_empty());
-    }
-
-    #[test]
-    fn a_reply_with_nothing_outstanding_is_ignored() {
-        let (mut flow, _) = GreetFlow::new(at(0), config());
-        assert!(flow.step(at(0), ok()).is_empty());
-    }
-
-    #[test]
-    fn construction_arms_a_wake_for_an_autologin_request() {
-        let (flow, _) = GreetFlow::new(at(0), kiosk());
-        assert!(
-            flow.next_wake().is_some(),
-            "no deadline armed at construction"
-        );
-        let (flow, _) = GreetFlow::new(at(0), config());
-        assert!(flow.next_wake().is_none());
-    }
-
-    #[test]
-    fn a_silent_greetd_does_not_wedge_the_greeter() {
-        let mut flow = at_prompt(kiosk());
-        flow.step(at(0), respond("hunter2"));
-        assert!(flow.next_wake().is_some(), "no deadline armed");
-        let cmds = flow.step(at(REQUEST_TIMEOUT.as_millis() as u64), GreetEvent::Tick);
-        assert!(has(&cmds, &GreetCmd::SetBusy(false)), "{cmds:?}");
-        assert!(has(
-            &cmds,
-            &GreetCmd::ShowError("greetd did not respond".into())
-        ));
-        assert!(
-            cmds.iter().any(|c| matches!(c, GreetCmd::CreateSession(_))),
-            "the greeter must be answerable again: {cmds:?}"
-        );
-        assert!(flow.next_wake().is_some());
-    }
-
-    #[test]
-    fn a_non_auth_error_does_not_loop_forever() {
-        let mut flow = at_prompt(config());
-        flow.step(at(0), respond("pw"));
-        let cmds = flow.step(at(0), err(false, "no such user"));
-        assert!(has(&cmds, &GreetCmd::ShowError("no such user".into())));
-        assert!(
-            !has(&cmds, &GreetCmd::CancelSession),
-            "a refused request must not reopen the same conversation: {cmds:?}"
-        );
-        assert_eq!(flow.phase(), GreetPhase::AwaitingUser);
-    }
-
-    #[test]
-    fn busy_is_a_level_not_a_balanced_pair() {
-        let (mut flow, boot) = GreetFlow::new(at(0), kiosk());
-        let mut busy: Vec<bool> = boot
-            .iter()
-            .filter_map(|c| match c {
-                GreetCmd::SetBusy(on) => Some(*on),
-                _ => None,
             })
-            .collect();
-        for event in [prompt("Password:", true), respond("ok"), ok(), ok()] {
-            busy.extend(flow.step(at(0), event).iter().filter_map(|c| match c {
-                GreetCmd::SetBusy(on) => Some(*on),
-                _ => None,
-            }));
-        }
-        assert_eq!(busy, vec![true, false, true, false], "{busy:?}");
+        );
+        rig.submit("bob");
+        rig.ui(UiMessage::Cancel);
+        assert!(
+            !rig.cmds
+                .iter()
+                .any(|cmd| matches!(cmd, GreetCmd::SelectedUser { .. }))
+        );
+        rig.ui(UiMessage::Cancel);
+        assert_eq!(rig.cmds, []);
     }
 
     #[test]
-    fn the_typed_password_never_reaches_a_debug_rendering() {
-        let event = respond("hunter2");
-        assert!(!format!("{event:?}").contains("hunter2"), "{event:?}");
-        let mut flow = at_prompt(kiosk());
-        let cmds = flow.step(at(0), respond("hunter2"));
-        assert!(!format!("{cmds:?}").contains("hunter2"), "{cmds:?}");
-        assert!(has(&cmds, &GreetCmd::PostResponse(Some("hunter2".into()))));
+    fn escape_offers_a_fixed_user_again() {
+        let mut rig = Rig::new(fixed());
+        rig.ui(UiMessage::Cancel);
+        assert_eq!(rig.flow.user(), Some("kiosk"));
+        assert_eq!(rig.shown(), [prompt(PASSWORD_PROMPT, true)]);
+        rig.ui(UiMessage::SelectUser(0));
+        assert_eq!(rig.cmds, [], "a fixed user has no list to pick from");
+    }
+
+    #[test]
+    fn the_reply_to_a_cancel_never_starts_a_session() {
+        for config in [fixed(), listed()] {
+            let mut rig = Rig::at_question(config);
+            rig.ui(UiMessage::Cancel);
+            assert_eq!(rig.request(), Some(&GreetdRequest::CancelSession));
+            rig.reply(GreetdReply::Success);
+            assert_eq!(rig.request(), None);
+            assert!(!rig.signed_in());
+        }
+    }
+
+    #[test]
+    fn a_reply_nobody_waits_for_is_ignored() {
+        let mut rig = Rig::new(listed());
+        for reply in [GreetdReply::Success, question("Password:", true), refused()] {
+            rig.reply(reply);
+            assert_eq!(rig.cmds, []);
+        }
+        rig.step(GreetEvent::GreetdLost("broken pipe".into()));
+        assert_eq!(rig.cmds, []);
+        assert_eq!(rig.flow.phase(), GreetPhase::AwaitingCommit);
+    }
+
+    #[test]
+    fn input_while_greetd_works_sends_nothing() {
+        let mut rig = Rig::new(listed());
+        rig.submit("hunter2");
+        for message in [
+            UiMessage::Respond("again".into()),
+            UiMessage::Cancel,
+            UiMessage::SelectUser(GUEST),
+        ] {
+            rig.ui(message);
+            assert_eq!(rig.cmds, []);
+        }
+        rig.reply(question("Password:", true));
+        assert_eq!(rig.request(), Some(&answer("hunter2")));
+    }
+
+    #[test]
+    fn a_lost_reply_keeps_the_field_and_signs_nobody_in() {
+        let mut rig = Rig::new(listed());
+        rig.submit("hunter2");
+        rig.step(GreetEvent::GreetdLost("broken pipe".into()));
+        assert_eq!(
+            rig.cmds,
+            [
+                GreetCmd::Ui(UiCmd::SetBusy(false)),
+                GreetCmd::Failed("broken pipe".into())
+            ]
+        );
+        assert_eq!(rig.flow.phase(), GreetPhase::AwaitingCommit);
+        rig.submit("hunter2");
+        assert_eq!(rig.request(), Some(&create("alice")));
+    }
+
+    #[test]
+    fn a_question_after_start_session_signs_nobody_in() {
+        let mut rig = Rig::at_question(listed());
+        rig.submit("right");
+        rig.reply(GreetdReply::Success);
+        rig.reply(question("Again:", true));
+        assert!(matches!(rig.cmds.last(), Some(GreetCmd::Failed(_))));
+        assert_eq!(rig.shown(), []);
+        rig.reply(GreetdReply::Success);
+        assert_eq!(rig.cmds, []);
+        assert!(!rig.flow.is_complete());
+    }
+
+    #[test]
+    fn a_started_session_takes_no_further_input() {
+        let mut rig = Rig::at_question(listed());
+        rig.submit("right");
+        rig.reply(GreetdReply::Success);
+        rig.reply(GreetdReply::Success);
+        for message in [
+            UiMessage::Respond("again".into()),
+            UiMessage::Cancel,
+            UiMessage::SelectUser(GUEST),
+        ] {
+            rig.ui(message);
+            assert_eq!(rig.request(), None);
+            assert_eq!(rig.shown(), []);
+            assert!(rig.flow.is_complete());
+        }
+    }
+
+    #[test]
+    fn a_user_who_was_asked_nothing_last_time_is_signed_in_unasked() {
+        let mut rig = Rig::new(GreetConfig {
+            unprompted_user: Some("alice".into()),
+            ..listed()
+        });
+        assert_eq!(rig.request(), Some(&create("alice")));
+        rig.reply(GreetdReply::Success);
+        rig.reply(GreetdReply::Success);
+        assert!(rig.cmds.contains(&GreetCmd::SignedIn { automatic: true }));
+        assert!(!rig.flow.spoke());
+    }
+
+    #[test]
+    fn a_lost_unasked_sign_in_offers_the_users_own_field() {
+        let mut rig = Rig::new(GreetConfig {
+            unprompted_user: Some("alice".into()),
+            ..listed()
+        });
+        rig.step(GreetEvent::GreetdLost("broken pipe".into()));
+        assert_eq!(rig.shown(), [prompt(PASSWORD_PROMPT, true)]);
+        assert_eq!(
+            rig.cmds.last(),
+            Some(&GreetCmd::Failed("broken pipe".into()))
+        );
+        assert_eq!(rig.flow.phase(), GreetPhase::AwaitingCommit);
+    }
+
+    #[test]
+    fn a_pause_starts_at_the_name_stage_and_says_why() {
+        let rig = Rig::new(GreetConfig {
+            start: GreetStart::Paused {
+                notice: "paused".into(),
+            },
+            unprompted_user: Some("alice".into()),
+            ..listed()
+        });
+        assert_eq!(rig.request(), None);
+        assert_eq!(
+            rig.shown(),
+            [
+                prompt(USERNAME_PROMPT, false),
+                UiCmd::ShowError("paused".into())
+            ]
+        );
+        assert_eq!(
+            rig.journal()[0],
+            "user -> <other> (automatic login paused), list=3"
+        );
+    }
+
+    #[test]
+    fn the_start_is_journaled_with_its_reason() {
+        let remembered = GreetConfig {
+            start: GreetStart::Listed { remembered: true },
+            ..listed()
+        };
+        for (config, line) in [
+            (name_stage(), "user -> <other> (no user list), list=0"),
+            (fixed(), "user -> kiosk (fixed), list=0"),
+            (listed(), "user -> alice (default), list=3"),
+            (remembered, "user -> alice (remembered), list=3"),
+        ] {
+            assert_eq!(Rig::new(config).journal()[0], line);
+        }
+    }
+
+    #[test]
+    fn journal_stamps_come_from_the_injected_clock() {
+        let mut rig = Rig::at_question(listed());
+        rig.submit("right");
+        rig.clock = Duration::from_millis(4_200);
+        rig.reply(GreetdReply::Success);
+        assert_eq!(
+            rig.journal(),
+            ["[t+4200ms] auth: greetd accepted the credentials, sending start_session"]
+        );
+        rig.clock = Duration::from_millis(4_250);
+        rig.reply(GreetdReply::Success);
+        assert_eq!(rig.journal(), ["[t+4250ms] auth: start_session accepted"]);
+    }
+
+    #[test]
+    fn busy_covers_exactly_the_wait_for_greetd() {
+        let mut rig = Rig::new(listed());
+        let mut busy = false;
+        let replies = [
+            GreetdReply::Info("Touch the key".into()),
+            question("Password:", true),
+            refused(),
+            GreetdReply::Success,
+        ];
+        rig.submit("hunter2");
+        for reply in replies {
+            for cmd in &rig.cmds {
+                if let GreetCmd::Ui(UiCmd::SetBusy(on)) = cmd {
+                    busy = *on;
+                }
+            }
+            assert_eq!(busy, rig.request().is_some());
+            rig.reply(reply);
+        }
+        assert_eq!(rig.cmds[0], GreetCmd::Ui(UiCmd::SetBusy(false)));
+        assert_eq!(rig.request(), None);
+    }
+
+    #[test]
+    fn a_password_never_reaches_a_debug_rendering() {
+        let mut rig = Rig::at_question(listed());
+        let event = GreetEvent::Ui(UiMessage::Respond("hunter2".into()));
+        assert!(!format!("{event:?}").contains("hunter2"));
+        rig.step(event);
+        assert_eq!(rig.request(), Some(&answer("hunter2")));
+        assert!(!format!("{:?}", rig.cmds).contains("hunter2"));
+    }
+
+    #[test]
+    fn a_name_that_may_be_a_password_stays_out_of_the_journal() {
+        let mut rig = Rig::new(name_stage());
+        let mut lines = Vec::new();
+        rig.submit("hunter2");
+        lines.extend(rig.journal().into_iter().map(str::to_owned));
+        rig.submit("");
+        lines.extend(rig.journal().into_iter().map(str::to_owned));
+        rig.reply(question("hunter2's password:", true));
+        lines.extend(rig.journal().into_iter().map(str::to_owned));
+        rig.submit("answer");
+        rig.reply(GreetdReply::Refused("no such user: hunter2".into()));
+        lines.extend(rig.journal().into_iter().map(str::to_owned));
+        assert!(lines.contains(&"auth open user=<typed>".to_owned()));
+        assert!(lines.contains(&"auth: greetd error: <hidden>".to_owned()));
+        assert!(
+            !lines.iter().any(|line| line.contains("hunter2")),
+            "{lines:?}"
+        );
+    }
+
+    #[test]
+    fn pam_codes_become_short_messages() {
+        assert_eq!(
+            friendly_error("pam_authenticate: AUTH_ERR"),
+            "Incorrect password"
+        );
+        assert_eq!(
+            friendly_error("pam_authenticate: USER_UNKNOWN"),
+            "Incorrect password"
+        );
+        assert_eq!(
+            friendly_error("pam_authenticate: MAXTRIES"),
+            "Too many failed attempts. Try again later."
+        );
+        assert_eq!(
+            friendly_error("pam_acct_mgmt: ACCT_EXPIRED"),
+            "This account has expired"
+        );
+        assert_eq!(
+            friendly_error("pam_acct_mgmt: NEW_AUTHTOK_REQD"),
+            "Your password has expired"
+        );
+        assert_eq!(friendly_error("pam_authenticate: WEIRD"), "Sign-in failed");
+        assert_eq!(friendly_error("bad password"), "bad password");
+        assert_eq!(
+            friendly_error("session already started: yes"),
+            "session already started: yes"
+        );
     }
 }
