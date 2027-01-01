@@ -11,6 +11,7 @@ use smithay::backend::allocator::gbm::GbmBuffer;
 use smithay::backend::drm::{DrmDeviceFd, gbm::framebuffer_from_bo};
 use smithay::utils::DeviceFd;
 use vigil_gl::{GlContext, GlSurface, GlWindow};
+use vigil_theme::Theme;
 
 use drm::control::Device as ControlDevice;
 
@@ -91,15 +92,9 @@ fn main() {
     }))
     .expect("set platform");
 
-    let mut compiler = slint_interpreter::Compiler::default();
-    compiler.set_style("fluent".into());
-    let source = include_str!("../../../themes/default/theme.slint");
-    let result = spin_on(compiler.build_from_source(source.into(), Default::default()));
-    for diagnostic in result.diagnostics() {
-        vigil_log::say!("theme: {diagnostic}");
-    }
-    let definition = result.component("DefaultTheme").expect("DefaultTheme");
-    let instance = definition.create().expect("instantiate");
+    let instance = Theme::load_or_default(None)
+        .instantiate()
+        .expect("instantiate");
     instance
         .set_property("panel-visible", slint_interpreter::Value::Bool(true))
         .expect("panel");
@@ -142,24 +137,4 @@ fn main() {
         .unwrap_or(1500);
     std::thread::sleep(std::time::Duration::from_millis(hold));
     vigil_log::out!("DONE");
-}
-
-#[allow(unsafe_code)]
-fn spin_on<F: std::future::Future>(future: F) -> F::Output {
-    use std::task::{Context, Poll, RawWaker, RawWakerVTable, Waker};
-    fn noop(_: *const ()) {}
-    fn clone(_: *const ()) -> RawWaker {
-        RawWaker::new(std::ptr::null(), &VTABLE)
-    }
-    static VTABLE: RawWakerVTable = RawWakerVTable::new(clone, noop, noop, noop);
-    // SAFETY: every vtable entry ignores the null data pointer, and clone hands
-    // back the same no-op waker.
-    let waker = unsafe { Waker::from_raw(RawWaker::new(std::ptr::null(), &VTABLE)) };
-    let mut context = Context::from_waker(&waker);
-    let mut future = std::pin::pin!(future);
-    loop {
-        if let Poll::Ready(value) = future.as_mut().poll(&mut context) {
-            return value;
-        }
-    }
 }

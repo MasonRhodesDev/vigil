@@ -1,4 +1,4 @@
-#![deny(unsafe_code)]
+#![forbid(unsafe_code)]
 use std::cell::RefCell;
 use std::os::fd::OwnedFd;
 use std::rc::Rc;
@@ -12,6 +12,7 @@ use smithay::utils::DeviceFd;
 use vigil_core::{Canvas, Presenter};
 use vigil_gl::{GlContext, GlWindow};
 use vigil_present_gl::GbmPresenter;
+use vigil_theme::Theme;
 
 use smithay::reexports::drm::control::Device as ControlDevice;
 
@@ -81,15 +82,9 @@ fn main() {
     }))
     .expect("set platform");
 
-    let mut compiler = slint_interpreter::Compiler::default();
-    compiler.set_style("fluent".into());
-    let source = include_str!("../../../themes/default/theme.slint");
-    let result = spin_on(compiler.build_from_source(source.into(), Default::default()));
-    for diagnostic in result.diagnostics() {
-        vigil_log::say!("theme: {diagnostic}");
-    }
-    let definition = result.component("DefaultTheme").expect("DefaultTheme");
-    let instance = definition.create().expect("instantiate");
+    let instance = Theme::load_or_default(None)
+        .instantiate()
+        .expect("instantiate");
     instance
         .set_property("panel-visible", slint_interpreter::Value::Bool(true))
         .expect("panel");
@@ -151,24 +146,4 @@ fn main() {
     vigil_log::out!("MODESET OK: a GL frame is on the CRTC");
     std::thread::sleep(std::time::Duration::from_millis(hold));
     vigil_log::out!("DONE");
-}
-
-#[allow(unsafe_code)]
-fn spin_on<F: std::future::Future>(future: F) -> F::Output {
-    use std::task::{Context, Poll, RawWaker, RawWakerVTable, Waker};
-    fn noop(_: *const ()) {}
-    fn clone(_: *const ()) -> RawWaker {
-        RawWaker::new(std::ptr::null(), &VTABLE)
-    }
-    static VTABLE: RawWakerVTable = RawWakerVTable::new(clone, noop, noop, noop);
-    // SAFETY: every vtable entry ignores the null data pointer, and clone hands
-    // back the same no-op waker.
-    let waker = unsafe { Waker::from_raw(RawWaker::new(std::ptr::null(), &VTABLE)) };
-    let mut context = Context::from_waker(&waker);
-    let mut future = std::pin::pin!(future);
-    loop {
-        if let Poll::Ready(value) = future.as_mut().poll(&mut context) {
-            return value;
-        }
-    }
 }
