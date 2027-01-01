@@ -585,6 +585,96 @@ fn a_click_on_the_board_runs_the_button_under_it() {
     assert_eq!(simulator.mode, Mode::Lock);
 }
 
+fn login(simulator: &Simulator) -> LoginState {
+    simulator.login_state().expect("the login is shown")
+}
+
+#[test]
+fn every_monitor_shows_the_login_as_far_as_it_has_come() {
+    let platform = VigilPlatform::install().unwrap();
+    for steps in [
+        &["type wrong", "press enter"][..],
+        &["user 1", "press enter"],
+        &["user 1", "press enter", "press escape"],
+        &["session 1", "type vigil", "press enter"],
+    ] {
+        let mut before = vec!["preset dual-landscape", "hotplug"];
+        before.extend(steps);
+        let mut after = steps.to_vec();
+        after.extend(["preset dual-landscape", "hotplug"]);
+        let shown_live = picture(&mut open(&platform, None), &before);
+        let shown_late = picture(&mut open(&platform, None), &after);
+        assert!(shown_live == shown_late, "{steps:?}");
+    }
+}
+
+#[test]
+fn a_new_start_forgets_the_login_before_it() {
+    let platform = VigilPlatform::install().unwrap();
+    let mut simulator = open(&platform, None);
+    let fresh = login(&simulator);
+    for command in ["state login", "login listed"] {
+        run(
+            &mut simulator,
+            &["session 1", "user 1", "press enter", "type 12", command],
+        );
+        assert_eq!(login(&simulator), fresh, "{command}");
+    }
+    run(&mut simulator, &["type vigil", "press enter"]);
+    assert_eq!(login(&simulator).phase, "complete");
+}
+
+#[test]
+fn login_commands_are_refused_where_no_login_is_shown() {
+    let platform = VigilPlatform::install().unwrap();
+    let mut simulator = open(&platform, None);
+    run(&mut simulator, &["state lock"]);
+    assert!(simulator.login_state().is_none());
+    for command in [
+        "type vigil",
+        "press enter",
+        "user 0",
+        "session 0",
+        "power reboot",
+    ] {
+        assert!(refuses(&mut simulator, command), "{command}");
+    }
+}
+
+#[test]
+fn the_letter_that_opens_the_drawer_can_be_typed_into_the_login() {
+    let platform = VigilPlatform::install().unwrap();
+    let mut simulator = open(&platform, None);
+    let letter = Key::Character("d".into());
+    assert_eq!(simulator.shortcut(&letter), None);
+    run(&mut simulator, &["state lock"]);
+    assert_eq!(
+        simulator.shortcut(&letter),
+        Some(ControlCommand::Drawer(None))
+    );
+}
+
+#[test]
+fn no_answer_reaches_the_trace() {
+    let platform = VigilPlatform::install().unwrap();
+    let mut simulator = open(&platform, None);
+    run(
+        &mut simulator,
+        &[
+            "user 4",
+            "type mallory",
+            "press enter",
+            "type hunter2",
+            "press enter",
+        ],
+    );
+    assert!(refuses(&mut simulator, "type two words"));
+    let trace = simulator.trace.borrow().join("\n");
+    for hidden in ["mallory", "hunter2", "two", "keysym"] {
+        assert!(!trace.contains(hidden), "{hidden} is in {trace}");
+    }
+}
+
 #[test]
 fn a_scenario_writes_the_frame_it_reports() {
     let platform = VigilPlatform::install().unwrap();

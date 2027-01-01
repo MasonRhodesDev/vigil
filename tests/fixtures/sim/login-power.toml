@@ -1,0 +1,4 @@
+mode = "login"
+commands = ["power reboot", "power poweroff"]
+expect_mode = "Login"
+expect_login = "offered"

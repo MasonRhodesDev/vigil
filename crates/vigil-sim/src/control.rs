@@ -2,8 +2,10 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use vigil_config::{LockWarning, WarningAnimation, WarningKeyframe};
+use vigil_core::PowerAction;
 
 use crate::Mode;
+use crate::login::Start;
 use crate::outputs::Preset;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -93,10 +95,28 @@ impl Pick {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LoginKey {
+    Enter,
+    Escape,
+    Tab,
+}
+
+fn row(word: &str) -> Result<usize, String> {
+    word.parse()
+        .map_err(|_| format!("invalid row number {word:?}"))
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum ControlCommand {
     State(Mode),
     LockWait,
+    Login(Start),
+    Type(String),
+    Press(LoginKey),
+    User(usize),
+    Session(usize),
+    Power(PowerAction),
     Restart,
     Pause(Option<bool>),
     Advance(u64),
@@ -120,6 +140,17 @@ pub fn parse(command: &str) -> Result<ControlCommand, String> {
             .map(ControlCommand::State)
             .ok_or_else(|| format!("unknown state {mode:?}")),
         ["lock", "--wait"] => Ok(ControlCommand::LockWait),
+        ["login", start] => Start::parse(start)
+            .map(ControlCommand::Login)
+            .ok_or_else(|| format!("unknown login start {start:?}")),
+        ["type", text] => Ok(ControlCommand::Type((*text).to_owned())),
+        ["press", "enter"] => Ok(ControlCommand::Press(LoginKey::Enter)),
+        ["press", "escape"] => Ok(ControlCommand::Press(LoginKey::Escape)),
+        ["press", "tab"] => Ok(ControlCommand::Press(LoginKey::Tab)),
+        ["user", index] => row(index).map(ControlCommand::User),
+        ["session", index] => row(index).map(ControlCommand::Session),
+        ["power", "reboot"] => Ok(ControlCommand::Power(PowerAction::Reboot)),
+        ["power", "poweroff"] => Ok(ControlCommand::Power(PowerAction::Poweroff)),
         ["restart"] => Ok(ControlCommand::Restart),
         ["pause"] => Ok(ControlCommand::Pause(Some(true))),
         ["pause", "toggle"] => Ok(ControlCommand::Pause(None)),
@@ -152,6 +183,7 @@ pub fn parse(command: &str) -> Result<ControlCommand, String> {
         ["export", path] => Ok(ControlCommand::Export((*path).into())),
         ["export"] => Err("export requires a PNG path".into()),
         [] => Err("empty command".into()),
+        [word @ ("type" | "press" | "power"), ..] => Err(format!("invalid {word} command")),
         _ => Err(format!("unknown command {command:?}")),
     }
 }

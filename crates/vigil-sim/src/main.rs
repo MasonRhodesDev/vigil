@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 
 use std::cell::RefCell;
+use std::collections::VecDeque;
 use std::fs;
 use std::io::{Read, Write};
 use std::num::NonZeroU32;
@@ -13,13 +14,16 @@ use std::time::{Duration, Instant};
 
 use backdrop::{Backdrops, Blend};
 use compose::Stage;
-use control::{ControlCommand, Moment, Pick};
+use control::{ControlCommand, LoginKey, Moment, Pick};
+use login::{Login, LoginState, Start};
 use outputs::{OutputState, Outputs};
 use scene::Look;
 use serde::Deserialize;
 use softbuffer::{Context, Surface};
-use vigil_core::{InputEvent, KeyText, OutputId};
-use vigil_flow::{ElementSample, FlowCmd, FlowEvent, FlowPhase, LockFlow, Now};
+use vigil_core::{InputEvent, KeyText, OutputId, UiMessage};
+use vigil_flow::{
+    ElementSample, FlowCmd, FlowEvent, FlowPhase, GreetCmd, GreetEvent, GreetHost, LockFlow, Now,
+};
 use vigil_ui::VigilPlatform;
 use winit::application::ApplicationHandler;
 use winit::dpi::{PhysicalPosition, PhysicalSize};
@@ -33,6 +37,7 @@ mod board;
 mod compose;
 mod control;
 mod draw;
+mod login;
 mod outputs;
 mod scene;
 #[cfg(test)]
@@ -41,6 +46,7 @@ mod tests;
 const WIDTH: u32 = 1280;
 const HEIGHT: u32 = 800;
 const ANIMATION_FRAME: Duration = Duration::from_millis(16);
+const ESCAPE: u32 = 0xff1b;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Mode {
@@ -172,6 +178,9 @@ struct Simulator {
     policy: vigil_config::Lock,
     outputs: Outputs,
     backdrops: Backdrops,
+    login: Option<Login>,
+    login_start: Start,
+    messages: Rc<RefCell<VecDeque<UiMessage>>>,
     flow: Option<LockFlow>,
     hold_lock: bool,
     progress: (f32, f32),
@@ -234,10 +243,14 @@ impl Simulator {
         config: Option<vigil_config::Lock>,
     ) -> Self {
         let trace: Rc<RefCell<Vec<String>>> = Rc::default();
-        let messages = trace.clone();
+        let messages: Rc<RefCell<VecDeque<UiMessage>>> = Rc::default();
+        let (heard, queue) = (trace.clone(), messages.clone());
         let outputs = Outputs::new(
             platform,
-            Rc::new(move |message| messages.borrow_mut().push(format!("ui: {message:?}"))),
+            Rc::new(move |message| {
+                heard.borrow_mut().push(format!("ui: {message:?}"));
+                queue.borrow_mut().push_back(message);
+            }),
         );
         let now = Instant::now();
         let mut simulator = Self {
@@ -245,6 +258,9 @@ impl Simulator {
             policy: preview_policy(config),
             outputs,
             backdrops: Backdrops::default(),
+            login: None,
+            login_start: Start::Listed,
+            messages,
             flow: None,
             hold_lock: false,
             progress: (0.0, 0.0),
@@ -294,7 +310,7 @@ impl Simulator {
             return;
         };
         let body = format!(
-            "{{\n  \"mode\": \"{:?}\",\n  \"warning_phase\": {},\n  \"time_ms\": {},\n  \"frost\": {:.4},\n  \"wallpaper\": {:.4},\n  \"panel_visible\": {},\n  \"paused\": {},\n  \"blur_enabled\": {},\n  \"drawer_open\": {},\n  \"outputs\": {}\n}}\n",
+            "{{\n  \"mode\": \"{:?}\",\n  \"warning_phase\": {},\n  \"time_ms\": {},\n  \"frost\": {:.4},\n  \"wallpaper\": {:.4},\n  \"panel_visible\": {},\n  \"paused\": {},\n  \"blur_enabled\": {},\n  \"drawer_open\": {},\n  \"login\": {},\n  \"outputs\": {}\n}}\n",
             self.mode,
             self.warning_phase()
                 .map_or_else(|| "null".into(), |value| format!("\"{value}\"")),
@@ -305,6 +321,7 @@ impl Simulator {
             self.paused,
             self.blur_enabled,
             self.drawer_open,
+            serde_json::to_string(&self.login_state()).expect("serialize the login state"),
             serde_json::to_string(&self.outputs.states()).expect("serialize output states")
         );
         if *self.last_state.borrow() == body {
@@ -315,6 +332,10 @@ impl Simulator {
         } else {
             *self.last_state.borrow_mut() = body;
         }
+    }
+
+    fn login_state(&self) -> Option<LoginState> {
+        self.login.as_ref().map(Login::state)
     }
 
     fn title(&self) -> String {
@@ -339,6 +360,8 @@ impl Simulator {
 
     fn enter_mode(&mut self) {
         self.flow = None;
+        self.login = None;
+        self.messages.borrow_mut().clear();
         self.hold_lock = false;
         self.progress = (0.0, 0.0);
         self.elements.clear();
@@ -355,7 +378,51 @@ impl Simulator {
             self.run_flow(boot);
             self.arm_input();
         }
+        if self.mode == Mode::Login {
+            let (login, boot) = Login::new(self.login_start);
+            self.login = Some(login);
+            self.run(boot);
+        }
         self.show_mode();
+    }
+
+    fn pump_login(&mut self) {
+        loop {
+            let message = self.messages.borrow_mut().pop_front();
+            let Some(message) = message else { return };
+            if self.login.is_some() {
+                let cmds = self.step(GreetEvent::Ui(message));
+                self.run(cmds);
+            }
+        }
+    }
+
+    fn cancels_login(&self, event: &InputEvent) -> bool {
+        self.login.is_some()
+            && self.outputs.field_focused()
+            && matches!(
+                event,
+                InputEvent::Key {
+                    keysym: ESCAPE,
+                    pressed: true,
+                    ..
+                }
+            )
+    }
+
+    fn tap(&mut self, keysym: u32, utf8: Option<&str>) {
+        for pressed in [true, false] {
+            self.dispatch(InputEvent::Key {
+                keysym,
+                utf8: utf8.map(KeyText::from),
+                pressed,
+            });
+        }
+    }
+
+    fn select(&mut self, message: UiMessage) {
+        self.messages.borrow_mut().push_back(message);
+        self.pump_login();
     }
 
     fn arm_input(&mut self) {
@@ -378,6 +445,7 @@ impl Simulator {
         let (frost, wallpaper) = self.progress;
         let look = Look {
             mode: self.mode,
+            login: self.login.as_ref(),
             blend: match self.mode {
                 Mode::Login => None,
                 Mode::Lock => Some(Blend::LOCKED),
@@ -388,7 +456,7 @@ impl Simulator {
             },
             elements: &self.elements,
             banner: match self.mode {
-                Mode::Login => String::new(),
+                Mode::Login => self.login.as_ref().map(Login::banner).unwrap_or_default(),
                 Mode::Lock => "SIMULATED LOCK, host session unaffected".into(),
                 Mode::Warning => format!(
                     "Warning {:.1}s · frost {:.0}% · wallpaper {:.0}%",
@@ -550,7 +618,13 @@ impl Simulator {
     }
 
     fn dispatch(&mut self, event: InputEvent) {
-        self.trace.borrow_mut().push(format!("input: {event:?}"));
+        let heard = match &event {
+            InputEvent::Key { pressed, .. } if self.login.is_some() => {
+                format!("input: key, pressed {pressed}")
+            }
+            _ => format!("input: {event:?}"),
+        };
+        self.trace.borrow_mut().push(heard);
         self.wake_at = None;
         if self.mode == Mode::Warning
             && !self.paused
@@ -558,9 +632,12 @@ impl Simulator {
             && self.accept_warning_input
         {
             self.raise(FlowEvent::Input(event));
+        } else if self.cancels_login(&event) {
+            self.messages.borrow_mut().push_back(UiMessage::Cancel);
         } else {
             self.outputs.dispatch(event);
         }
+        self.pump_login();
     }
 
     fn pointer_moved(&mut self, x: f64, y: f64) {
@@ -629,7 +706,7 @@ impl Simulator {
             Key::Named(NamedKey::F3) => Some(ControlCommand::State(Mode::Warning)),
             Key::Named(NamedKey::Space) if warning || frozen => Some(ControlCommand::Pause(None)),
             Key::Named(NamedKey::ArrowRight) if frozen => Some(ControlCommand::Advance(1000)),
-            Key::Character(key) if key.eq_ignore_ascii_case("d") => {
+            Key::Character(key) if key.eq_ignore_ascii_case("d") && self.login.is_none() => {
                 Some(ControlCommand::Drawer(None))
             }
             Key::Character(key) if key.eq_ignore_ascii_case("b") && warning => {
@@ -643,7 +720,38 @@ impl Simulator {
         let mut export = None;
         match command {
             ControlCommand::LockWait => self.select_mode(Mode::Lock),
-            ControlCommand::State(mode) => self.select_mode(mode),
+            ControlCommand::State(mode) => {
+                self.login_start = Start::Listed;
+                self.select_mode(mode);
+            }
+            ControlCommand::Login(start) => {
+                self.record(format!("login: start {start:?}"));
+                self.login_start = start;
+                self.select_mode(Mode::Login);
+            }
+            ControlCommand::Type(text) if self.login.is_some() => {
+                for ch in text.chars() {
+                    self.tap(ch.into(), Some(ch.encode_utf8(&mut [0; 4])));
+                }
+            }
+            ControlCommand::Press(key) if self.login.is_some() => match key {
+                LoginKey::Enter => self.tap(0xff0d, Some("\r")),
+                LoginKey::Escape => self.tap(ESCAPE, None),
+                LoginKey::Tab => self.tap(0xff09, Some("\t")),
+            },
+            ControlCommand::User(row) if self.login.is_some() => {
+                self.select(UiMessage::SelectUser(row));
+            }
+            ControlCommand::Session(row) if self.login.is_some() => {
+                self.select(UiMessage::SelectSession(row));
+            }
+            ControlCommand::Power(action) if self.login.is_some() => {
+                self.select(UiMessage::Power(action));
+            }
+            ControlCommand::Advance(ms) if self.login.is_some() => {
+                self.sim_now += Duration::from_millis(ms);
+                self.record(format!("login: advance {ms}ms"));
+            }
             ControlCommand::Restart => {
                 self.record("warning: restart");
                 self.select_mode(Mode::Warning);
@@ -806,6 +914,49 @@ impl Simulator {
             }
             std::thread::sleep(Duration::from_millis(10));
         }
+    }
+}
+
+impl GreetHost for Simulator {
+    fn step(&mut self, event: GreetEvent) -> Vec<GreetCmd> {
+        let elapsed = self.sim_now;
+        self.login
+            .as_mut()
+            .map(|login| login.step(elapsed, event))
+            .unwrap_or_default()
+    }
+
+    fn perform(&mut self, cmd: GreetCmd) -> Option<GreetEvent> {
+        let login = self.login.as_mut()?;
+        match cmd {
+            GreetCmd::Greetd(request) => return Some(login.ask_greetd(request)),
+            GreetCmd::Ui(cmd) => {
+                cmd.show(&mut login.snapshot);
+                for output in self.outputs.connected_mut() {
+                    cmd.show(&mut output.window);
+                }
+            }
+            GreetCmd::SelectedUser { .. } => {
+                for output in self.outputs.connected_mut() {
+                    login.show_user(&mut output.window);
+                }
+            }
+            GreetCmd::SelectedSession(index) => {
+                for output in self.outputs.connected_mut() {
+                    output.window.set_session_index(index);
+                }
+            }
+            GreetCmd::Power(action) => self.record(format!("login: power {action:?}, simulated")),
+            GreetCmd::Journal(line) => self.record(format!("login: {line}")),
+            GreetCmd::Failed(error) => self.record(format!("login: failed: {error}")),
+            GreetCmd::SignedIn { automatic } => {
+                let session = login.session();
+                self.record(format!(
+                    "login: signed in, session {session}, automatic {automatic}"
+                ));
+            }
+        }
+        None
     }
 }
 
@@ -1004,6 +1155,7 @@ struct ScenarioFixture {
     #[serde(default)]
     commands: Vec<String>,
     expect_mode: Option<String>,
+    expect_login: Option<String>,
     expect_phase: Option<String>,
     expect_frost: Option<f32>,
     expect_wallpaper: Option<f32>,
@@ -1013,6 +1165,7 @@ struct ScenarioFixture {
 struct ScenarioResult {
     mode: String,
     warning_phase: Option<String>,
+    login: Option<LoginState>,
     time_ms: u128,
     frost: f32,
     wallpaper: f32,
@@ -1061,6 +1214,13 @@ fn play_scenario(platform: VigilPlatform, source: &str) -> Result<ScenarioResult
     {
         return Err(format!("expected phase {expected:?}, got {phase:?}"));
     }
+    let login = simulator.login_state();
+    let login_phase = login.as_ref().map(|login| login.phase);
+    if let Some(expected) = fixture.expect_login.as_deref()
+        && login_phase != Some(expected)
+    {
+        return Err(format!("expected login {expected:?}, got {login_phase:?}"));
+    }
     let (frost, wallpaper) = simulator.progress;
     for (label, expected, actual) in [
         ("frost", fixture.expect_frost, frost),
@@ -1075,6 +1235,7 @@ fn play_scenario(platform: VigilPlatform, source: &str) -> Result<ScenarioResult
     Ok(ScenarioResult {
         mode,
         warning_phase: phase,
+        login,
         frost,
         wallpaper,
         panel_visible: simulator.outputs.panel_visible(),

@@ -1,0 +1,4 @@
+mode = "login"
+commands = ["preset dual-landscape", "type wrong", "press enter", "hotplug", "unplug DP-1", "origin next"]
+expect_mode = "Login"
+expect_login = "offered"
