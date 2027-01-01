@@ -1,0 +1,4 @@
+mode = "login"
+commands = ["login unasked"]
+expect_mode = "Login"
+expect_login = "complete"

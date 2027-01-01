@@ -1,0 +1,4 @@
+mode = "login"
+commands = ["login fixed", "press escape"]
+expect_mode = "Login"
+expect_login = "offered"

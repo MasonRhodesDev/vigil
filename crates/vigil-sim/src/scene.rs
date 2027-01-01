@@ -4,9 +4,11 @@ use vigil_ui::OutputWindow;
 
 use crate::Mode;
 use crate::backdrop::{Backdrops, Blend};
+use crate::login::Login;
 
 pub struct Look<'a> {
     pub mode: Mode,
+    pub login: Option<&'a Login>,
     pub blend: Option<Blend>,
     pub elements: &'a [ElementSample],
     pub banner: String,
@@ -37,7 +39,7 @@ pub struct Scene {
 impl Scene {
     pub fn show(&mut self, window: &mut OutputWindow, look: &Look<'_>, backdrops: &mut Backdrops) {
         if self.mode != Some(look.mode) {
-            dress(window, look.mode);
+            dress(window, look);
             self.mode = Some(look.mode);
         }
         if self.power != Some(look.power()) {
@@ -64,14 +66,12 @@ impl Scene {
     }
 }
 
-fn dress(window: &mut OutputWindow, mode: Mode) {
-    match mode {
+fn dress(window: &mut OutputWindow, look: &Look<'_>) {
+    match look.mode {
         Mode::Login => {
-            window.set_users(&["alice".into(), "Manual entry".into()]);
-            window.set_user_index(0);
-            window.set_sessions(&["Hyprland".into(), "Test session".into()]);
-            window.set_session_index(0);
-            window.show_prompt("Password:", true);
+            if let Some(login) = look.login {
+                login.dress(window);
+            }
         }
         Mode::Lock => {
             window.set_users(&["alice".into()]);

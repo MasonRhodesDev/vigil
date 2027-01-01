@@ -1,0 +1,4 @@
+mode = "login"
+commands = ["login name", "type alice", "press enter", "advance 250", "type vigil", "press enter"]
+expect_mode = "Login"
+expect_login = "complete"

@@ -623,10 +623,11 @@ mod tests {
     }
 }
 
-pub fn uptime_ms() -> u128 {
+pub fn uptime() -> std::time::Duration {
     static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
-    START
-        .get_or_init(std::time::Instant::now)
-        .elapsed()
-        .as_millis()
+    START.get_or_init(std::time::Instant::now).elapsed()
+}
+
+pub fn uptime_ms() -> u128 {
+    uptime().as_millis()
 }

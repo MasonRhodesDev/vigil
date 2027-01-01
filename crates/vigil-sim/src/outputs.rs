@@ -358,6 +358,12 @@ impl Outputs {
         }
     }
 
+    pub fn field_focused(&self) -> bool {
+        self.connected
+            .get(self.panel)
+            .is_some_and(|output| output.window.field_focused())
+    }
+
     pub fn render(&mut self) {
         for output in &mut self.connected {
             let (width, height) = output.spec.panel;

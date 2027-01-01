@@ -1316,6 +1316,24 @@ impl UiSnapshot {
     }
 }
 
+impl AuthUi for UiSnapshot {
+    fn show_prompt(&mut self, text: &str, secret: bool) {
+        self.on_prompt(text, secret);
+    }
+
+    fn show_info(&mut self, text: &str) {
+        text.clone_into(&mut self.info);
+    }
+
+    fn show_error(&mut self, text: &str) {
+        text.clone_into(&mut self.error);
+    }
+
+    fn set_busy(&mut self, busy: bool) {
+        self.busy = busy;
+    }
+}
+
 pub fn advance_timers() {
     slint::platform::update_timers_and_animations();
 }

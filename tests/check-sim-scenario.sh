@@ -67,4 +67,30 @@ for moment in committing locked; do
     expect "$moment-unplug" ".mode == \"Lock\" and $changed $order $locked and $unplugged and $one_panel"
 done
 
+said() {
+    printf '(.trace | index("login: %s"))' "$1"
+}
+signed_in='([.trace[] | select(startswith("login: signed in"))] | length == 1)'
+never_in='([.trace[] | select(startswith("login: signed in"))] | length == 0)'
+
+expect login-signs-in "$signed_in and $(said 'signed in, session Hyprland, automatic false') != null"
+expect login-retry "$signed_in and ([.trace[] | select(. == \"login: auth open user=alice\")] | length == 2)"
+expect login-refused "$never_in and .login.error == \"Incorrect password\" and .login.user == \"alice\""
+expect login-questions "$signed_in and .login.user == \"bob\""
+expect login-withheld "$never_in and .login.prompt == \"Security key PIN: \" and .login.secret"
+expect login-manual "$never_in and .login.error == \"Incorrect password\""
+expect login-manual 'tostring | contains("mallory") | not'
+expect login-switch "$never_in and .login.user == \"alice\" and $(said 'auth close user=bob unanswered') != null"
+expect login-cancel "$never_in and .login.user == null and .login.prompt == \"Username\""
+expect login-session "$signed_in and .login.session == \"Test session\""
+expect login-session-refused "$never_in and .login.error == \"This session could not be started\""
+expect login-power "$never_in and $(said 'power Reboot, simulated') < $(said 'power Poweroff, simulated')"
+expect login-lost "$never_in and $(said 'failed: greetd closed the connection') != null"
+expect login-name "$signed_in and $(said '[t+250ms] auth: start_session accepted') != null"
+expect login-fixed "$never_in and .login.user == \"alice\""
+expect login-paused "$never_in and (.login.error | startswith(\"Recent sessions ended\"))"
+expect login-paused-continues "$signed_in and .login.user == \"alice\""
+expect login-unasked "$signed_in and $(said 'signed in, session Hyprland, automatic true') != null"
+expect login-hotplug "$never_in and .login.error == \"Incorrect password\" and ([.outputs[].connector] == [\"DP-2\", \"HDMI-A-1\"])"
+
 echo "vigil-sim scenarios are deterministic and hold on every output"
