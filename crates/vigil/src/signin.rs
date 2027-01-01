@@ -1,7 +1,8 @@
+use std::collections::BTreeMap;
 use std::path::Path;
 
-use vigil_auth::{AuthMachine, Prompt};
 use vigil_config::{FirstQuestion, State};
+use vigil_flow::{GreetFlow, Prompt};
 
 use crate::autologin;
 
@@ -9,16 +10,21 @@ use crate::autologin;
 // a remembered question is matched word for word against what PAM asks.
 const MAX_QUESTION_BYTES: usize = 512;
 
-pub fn seed(auth: &mut AuthMachine, state: &mut State, path: &Path) {
+#[derive(Debug, Default)]
+pub struct Recalled {
+    pub unprompted_user: Option<String>,
+    pub first_questions: BTreeMap<String, Prompt>,
+}
+
+pub fn recall(state: &mut State, path: &Path) -> Recalled {
     // Off disk and out of memory while the unasked sign-in is open, so no
     // later store carries it and a greeter that dies in it cannot open the
     // user unasked again; only a silent success writes it back.
     let unprompted = std::mem::take(&mut state.unprompted_user);
-    if !unprompted.is_empty() && state.store(path) {
-        auth.set_unprompted(Some(unprompted));
-    }
-    auth.set_first_questions(
-        state
+    let forgotten = !unprompted.is_empty() && state.store(path);
+    Recalled {
+        unprompted_user: forgotten.then_some(unprompted),
+        first_questions: state
             .first_question
             .iter()
             .filter(|question| question.text.len() <= MAX_QUESTION_BYTES)
@@ -30,34 +36,34 @@ pub fn seed(auth: &mut AuthMachine, state: &mut State, path: &Path) {
                 (question.user.clone(), prompt)
             })
             .collect(),
-    );
+    }
 }
 
-pub fn observe(state: &mut State, auth: &AuthMachine) -> bool {
+pub fn observe(state: &mut State, flow: &GreetFlow) -> bool {
     let before = state.clone();
     // A name typed at the name stage may be a mistyped password, so it
     // reaches the state file only through `signed_in`.
-    if !auth.typed_user() {
-        record_first_question(state, auth);
+    if !flow.typed_user() {
+        record_first_question(state, flow);
     }
     *state != before
 }
 
-pub fn signed_in(mut state: State, auth: &AuthMachine, session: Option<&str>) -> State {
-    if let (Some(user), Some(session)) = (auth.user(), session) {
+pub fn signed_in(mut state: State, flow: &GreetFlow, session: Option<&str>) -> State {
+    if let (Some(user), Some(session)) = (flow.user(), session) {
         state.user = user.to_owned();
         state.session = session.to_owned();
     }
-    state.unprompted_user = autologin::unprompted_user(auth.user(), auth.spoke());
-    record_first_question(&mut state, auth);
+    state.unprompted_user = autologin::unprompted_user(flow.user(), flow.spoke());
+    record_first_question(&mut state, flow);
     state
 }
 
-fn record_first_question(state: &mut State, auth: &AuthMachine) {
-    let Some(user) = auth.user() else {
+fn record_first_question(state: &mut State, flow: &GreetFlow) {
+    let Some(user) = flow.user() else {
         return;
     };
-    let question = auth
+    let question = flow
         .first_question()
         .filter(|prompt| !prompt.is_plain_password() && prompt.text.len() <= MAX_QUESTION_BYTES)
         .map(|prompt| FirstQuestion {
@@ -78,6 +84,8 @@ mod tests {
     use greetd_ipc::{AuthMessageType, ErrorType, Response};
     use vigil_core::{AuthUi, UiMessage};
 
+    use vigil_auth::testing::Greeter;
+
     use super::*;
     use crate::scripted_greetd::Greetd;
 
@@ -95,18 +103,20 @@ mod tests {
     }
 
     struct Start {
-        auth: AuthMachine,
+        auth: Greeter,
         state: State,
         ui: Fields,
     }
 
     impl Start {
         fn new(greetd: &Greetd) -> Self {
-            let mut auth = AuthMachine::connect(greetd.socket().to_str()).expect("connect");
+            let mut auth = Greeter::connect(greetd.socket().to_str()).expect("connect");
             auth.set_session(vec!["session".into()], Vec::new());
             let mut stored = State::load(&greetd.state_file());
             if let Some(state) = &mut stored {
-                seed(&mut auth, state, &greetd.state_file());
+                let recalled = recall(state, &greetd.state_file());
+                auth.set_unprompted(recalled.unprompted_user);
+                auth.set_first_questions(recalled.first_questions);
             }
             Self {
                 auth,
@@ -126,7 +136,7 @@ mod tests {
         }
 
         fn observed(&mut self, greetd: &Greetd) -> bool {
-            let changed = observe(&mut self.state, &self.auth);
+            let changed = observe(&mut self.state, self.auth.flow());
             if changed {
                 self.state.store(&greetd.state_file());
             }
@@ -135,7 +145,7 @@ mod tests {
 
         fn finished(self, greetd: &Greetd, session: Option<&str>) {
             assert!(self.auth.is_complete());
-            signed_in(self.state, &self.auth, session).store(&greetd.state_file());
+            signed_in(self.state, self.auth.flow(), session).store(&greetd.state_file());
         }
     }
 

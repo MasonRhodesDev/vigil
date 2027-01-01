@@ -43,7 +43,7 @@ mod tests {
     use std::rc::Rc;
 
     use greetd_ipc::{AuthMessageType, Response};
-    use vigil_auth::AuthMachine;
+    use vigil_auth::testing::Greeter;
     use vigil_core::{KeyText, OutputId, UiMessage};
     use vigil_theme::Theme;
     use vigil_ui::{OutputWindow, VigilPlatform};
@@ -125,15 +125,13 @@ mod tests {
     struct Rig {
         window: OutputWindow,
         queue: Rc<RefCell<VecDeque<UiMessage>>>,
-        auth: AuthMachine,
-        users: Vec<String>,
+        auth: Greeter,
     }
 
     impl Rig {
         fn with_pickers(greetd: &Greetd) -> Self {
             let mut rig = Self::new(greetd);
-            rig.users = vec!["alice".into(), "bob".into()];
-            rig.window.set_users(&rig.users);
+            rig.window.set_users(&["alice".into(), "bob".into()]);
             rig.window.set_user_index(0);
             rig.window.set_user_name("alice");
             rig.window
@@ -154,13 +152,12 @@ mod tests {
             let queue = Rc::new(RefCell::new(VecDeque::new()));
             let sink = queue.clone();
             window.on_ui_message(Rc::new(move |message| sink.borrow_mut().push_back(message)));
-            let mut auth = AuthMachine::connect(greetd.socket().to_str()).expect("connect");
+            let mut auth = Greeter::connect(greetd.socket().to_str()).expect("connect");
             auth.set_session(vec!["session".into()], Vec::new());
             Self {
                 window,
                 queue,
                 auth,
-                users: Vec::new(),
             }
         }
 
@@ -171,9 +168,8 @@ mod tests {
                 match message {
                     UiMessage::SelectUser(index) => {
                         self.window.set_user_index(index);
-                        let user = self.users.get(index).cloned();
                         self.auth
-                            .select_user(user.as_deref(), &mut self.window)
+                            .handle(message, &mut self.window)
                             .expect("select user");
                     }
                     UiMessage::SelectSession(index) => self.window.set_session_index(index),

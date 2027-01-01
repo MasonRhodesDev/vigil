@@ -21,6 +21,7 @@ vigil-outputs = { path = "../vigil-outputs" }
 vigil-present-dumb = { path = "../vigil-present-dumb" }
 vigil-input = { path = "../vigil-input" }
 vigil-auth = { path = "../vigil-auth" }
+vigil-flow.workspace = true
 vigil-theme = { path = "../vigil-theme" }
 vigil-ui = { path = "../vigil-ui" }
 vigil-login = { path = "../vigil-login" }
@@ -34,6 +35,7 @@ font8x8.workspace = true
 bytemuck = "1.25"
 
 [dev-dependencies]
+vigil-auth = { path = "../vigil-auth", features = ["testing"] }
 slint.workspace = true
 slint-interpreter.workspace = true
 vigil-log = { workspace = true, features = ["testing"] }

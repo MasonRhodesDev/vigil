@@ -4552,6 +4552,7 @@ dependencies = [
  "greetd_ipc",
  "serde_json",
  "vigil-core",
+ "vigil-flow",
  "vigil-log",
  "vigil-secret",
 ]
@@ -4572,6 +4573,15 @@ version = "0.5.2"
 dependencies = [
  "monitor-profiles",
  "vigil-secret",
+]
+
+[[package]]
+name = "vigil-flow"
+version = "0.5.2"
+dependencies = [
+ "vigil-config",
+ "vigil-core",
+ "vigil-warning",
 ]
 
 [[package]]
@@ -4624,6 +4634,14 @@ dependencies = [
  "slint-kit",
  "vigil-core",
  "vigil-log",
+]
+
+[[package]]
+name = "vigil-warning"
+version = "0.5.2"
+dependencies = [
+ "vigil-config",
+ "vigil-core",
 ]
 
 [[package]]

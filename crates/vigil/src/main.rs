@@ -26,11 +26,14 @@ use calloop::{EventLoop, Interest, LoopSignal, Mode, PostAction};
 use monitor_profiles::{ConnectedOutput, Profile, ResolvedOutput};
 use slint_idle_runtime::{DirtySet, IdleScheduler, Metrics, WaitDecision, WakeHandle};
 use users::OTHER_USER;
-use vigil_auth::AuthMachine;
+use vigil_auth::{AuthError, AuthMachine};
 use vigil_config::Config;
 use vigil_core::{
-    AuthUi, BackgroundFit, Canvas, FrameTarget, InputEvent, LoginEvent, OutputEvent, OutputId,
-    PowerAction, PresentError, Presenter, SessionEvent, UiMessage,
+    BackgroundFit, Canvas, FrameTarget, InputEvent, LoginEvent, OutputEvent, OutputId, PowerAction,
+    PresentError, Presenter, SessionEvent, UiMessage,
+};
+use vigil_flow::{
+    GreetCmd, GreetConfig, GreetEvent, GreetFlow, GreetHost, GreetStart, Now, SessionChoice,
 };
 use vigil_input::InputSystem;
 use vigil_login::LoginSession;
@@ -69,13 +72,6 @@ fn profiles_dir_fingerprint(dir: &std::path::Path) -> u64 {
         }
     }
     hasher.finish()
-}
-
-fn log_user(user: Option<&str>, why: &str, list: usize) {
-    vigil_log::say!(
-        "vigil: user -> {} ({why}), list={list}",
-        user.unwrap_or("<other>")
-    );
 }
 
 fn clock_interval(format: &str) -> Duration {
@@ -258,43 +254,6 @@ struct BackgroundResult {
     outputs: Vec<(OutputId, DecodedBackground)>,
 }
 
-struct FanUi<'a> {
-    entries: &'a mut [Entry],
-    snapshot: &'a mut UiSnapshot,
-}
-
-impl AuthUi for FanUi<'_> {
-    fn show_prompt(&mut self, text: &str, secret: bool) {
-        self.snapshot.on_prompt(text, secret);
-        for e in self.entries.iter_mut() {
-            e.window.show_prompt(text, secret);
-        }
-    }
-    fn reset_input(&mut self) {
-        for e in self.entries.iter_mut() {
-            e.window.reset_input();
-        }
-    }
-    fn show_info(&mut self, text: &str) {
-        self.snapshot.info = text.to_owned();
-        for e in self.entries.iter_mut() {
-            e.window.show_info(text);
-        }
-    }
-    fn show_error(&mut self, text: &str) {
-        self.snapshot.error = text.to_owned();
-        for e in self.entries.iter_mut() {
-            e.window.show_error(text);
-        }
-    }
-    fn set_busy(&mut self, busy: bool) {
-        self.snapshot.busy = busy;
-        for e in self.entries.iter_mut() {
-            e.window.set_busy(busy);
-        }
-    }
-}
-
 struct App {
     session: SessionManager,
     outputs: Vec<Option<OutputManager>>,
@@ -304,10 +263,10 @@ struct App {
     layout: Vec<ResolvedOutput>,
     input: InputSystem,
     auth: AuthMachine,
+    flow: GreetFlow,
+    failure: Option<String>,
     sessions: Vec<sessions::SessionEntry>,
-    selected_session: usize,
     users: Vec<String>,
-    selected_user: usize,
     remember: bool,
     state_file: PathBuf,
     state: vigil_config::State,
@@ -641,6 +600,39 @@ impl keys::KeySink for App {
 
     fn settle(&mut self) {
         self.pump_messages();
+    }
+}
+
+impl GreetHost for App {
+    fn step(&mut self, event: GreetEvent) -> Vec<GreetCmd> {
+        let now = Now::at(vigil_core::uptime());
+        self.flow.step(now, event)
+    }
+
+    fn perform(&mut self, cmd: GreetCmd) -> Option<GreetEvent> {
+        match cmd {
+            GreetCmd::Greetd(request) => return Some(self.auth.perform(request)),
+            GreetCmd::Ui(cmd) => {
+                cmd.show(&mut self.snapshot);
+                for e in self.entries.iter_mut() {
+                    cmd.show(&mut e.window);
+                }
+            }
+            GreetCmd::SelectedUser { index, user } => self.show_user(index, user),
+            GreetCmd::SelectedSession(index) => {
+                for e in self.entries.iter_mut() {
+                    e.window.set_session_index(index);
+                }
+            }
+            GreetCmd::Power(action) => self.power(action),
+            GreetCmd::Journal(line) => vigil_log::say!("vigil: {line}"),
+            GreetCmd::Failed(error) => self.failure = Some(error),
+            GreetCmd::SignedIn { automatic } => {
+                self.store_what_auth_learned();
+                self.finish_login(automatic);
+            }
+        }
+        None
     }
 }
 
@@ -1062,10 +1054,10 @@ impl App {
         window.set_panel_visible(false);
         let names: Vec<String> = self.sessions.iter().map(|s| s.name.clone()).collect();
         window.set_sessions(&names);
-        window.set_session_index(self.selected_session);
+        window.set_session_index(self.flow.selected_session());
         window.set_users(&self.users);
-        window.set_user_index(self.selected_user);
-        match self.users.get(self.selected_user) {
+        window.set_user_index(self.flow.selected_user());
+        match self.users.get(self.flow.selected_user()) {
             Some(name) if name != OTHER_USER => window.set_user_name(name),
             Some(_) => window.set_user_name(""),
             None => {
@@ -1253,50 +1245,32 @@ impl App {
             self.queue.borrow_mut().clear();
             return;
         }
-        loop {
-            let msg = self.queue.borrow_mut().pop_front();
-            let Some(msg) = msg else { break };
-            if let UiMessage::SelectSession(index) = msg {
-                self.select_session(index);
-                continue;
-            }
-            if let UiMessage::SelectUser(index) = msg {
-                self.select_user(index);
-                self.store_what_auth_learned();
-                if self.auth.is_complete() {
-                    self.finish_login(false);
-                    return;
-                }
-                continue;
-            }
-            if let UiMessage::Power(action) = msg {
-                self.power(action);
-                continue;
-            }
-            let asking_name = self.auth.awaiting_username();
-            let mut fan = FanUi {
-                entries: &mut self.entries,
-                snapshot: &mut self.snapshot,
+        while self.leaving.is_none() {
+            let message = self.queue.borrow_mut().pop_front();
+            let Some(message) = message else { break };
+            let context = match message {
+                UiMessage::SelectUser(_) => "select user",
+                _ => "auth",
             };
-            if let Err(e) = self.auth.handle(msg, &mut fan) {
-                vigil_log::say!("vigil: auth: {e}");
-            }
-            self.store_what_auth_learned();
-            if !asking_name
-                && self.auth.awaiting_username()
-                && let Some(row) = users::username_stage_row(&self.users, self.selected_user)
-            {
-                self.show_user(row, "cancel");
-            }
-            if self.auth.is_complete() {
-                self.finish_login(false);
-                return;
+            let cmds = self.step(GreetEvent::Ui(message));
+            if let Err(error) = self.greet(cmds) {
+                vigil_log::say!("vigil: {context}: {error}");
             }
         }
     }
 
+    fn greet(&mut self, cmds: Vec<GreetCmd>) -> Result<(), AuthError> {
+        self.run(cmds);
+        if self.leaving.is_none() {
+            self.store_what_auth_learned();
+        }
+        self.failure
+            .take()
+            .map_or(Ok(()), |error| Err(AuthError(error)))
+    }
+
     fn store_what_auth_learned(&mut self) {
-        if signin::observe(&mut self.state, &self.auth) {
+        if signin::observe(&mut self.state, &self.flow) {
             self.state.store(&self.state_file);
         }
     }
@@ -1310,8 +1284,8 @@ impl App {
         };
         let session = self
             .remember
-            .then(|| self.sessions[self.selected_session].name.as_str());
-        signin::signed_in(state, &self.auth, session).store(&self.state_file);
+            .then(|| self.sessions[self.flow.selected_session()].name.as_str());
+        signin::signed_in(state, &self.flow, session).store(&self.state_file);
         self.begin_leaving();
     }
 
@@ -1481,48 +1455,8 @@ impl App {
         }
     }
 
-    fn select_session(&mut self, index: usize) {
-        let Some(session) = self.sessions.get(index) else {
-            return;
-        };
-        self.selected_session = index;
-        self.auth
-            .set_session(session.cmd.clone(), session.env.clone());
-        for e in self.entries.iter_mut() {
-            e.window.set_session_index(index);
-        }
-    }
-
-    fn select_user(&mut self, index: usize) {
-        if !self.show_user(index, "picker") {
-            return;
-        }
-        let user = self.listed_user();
-        let mut fan = FanUi {
-            entries: &mut self.entries,
-            snapshot: &mut self.snapshot,
-        };
-        if let Err(e) = self.auth.select_user(user.as_deref(), &mut fan) {
-            vigil_log::say!("vigil: select user: {e}");
-        }
-    }
-
-    fn listed_user(&self) -> Option<String> {
-        self.users
-            .get(self.selected_user)
-            .filter(|name| name.as_str() != OTHER_USER)
-            .cloned()
-    }
-
-    fn show_user(&mut self, index: usize, why: &str) -> bool {
-        if index >= self.users.len() {
-            return false;
-        }
-        self.selected_user = index;
-        let default = self.listed_user();
-        log_user(default.as_deref(), why, self.users.len());
-        self.auth.set_default_user(default.clone());
-        self.appearance_registry = default
+    fn show_user(&mut self, index: usize, user: Option<String>) {
+        self.appearance_registry = user
             .as_deref()
             .map(appearance_profiles::Registry::load_published)
             .transpose()
@@ -1531,18 +1465,17 @@ impl App {
                 None
             })
             .unwrap_or_default();
-        self.appearance_bundle = default
+        self.appearance_bundle = user
             .as_deref()
             .and_then(|name| appearance_profiles::PreparedBundle::load_published(name).ok())
             .flatten();
-        self.background_cache_key = default.clone().unwrap_or_else(|| "<theme>".to_owned());
+        self.background_cache_key = user.clone().unwrap_or_else(|| "<theme>".to_owned());
         self.refresh_backgrounds_async();
-        let label = default.clone().unwrap_or_default();
+        let label = user.unwrap_or_default();
         for e in self.entries.iter_mut() {
             e.window.set_user_index(index);
             e.window.set_user_name(&label);
         }
-        true
     }
 
     fn refresh_backgrounds_async(&mut self) {
@@ -2211,19 +2144,57 @@ fn run() -> Result<i32, String> {
         .unwrap_or(0);
     let initial_session = initial_session(&session_list, remembered, &config.sessions.default);
 
-    let mut auth = AuthMachine::connect(cli.socket.as_deref()).map_err(|e| e.to_string())?;
-    auth.set_default_user(match user_list.get(selected_user) {
-        Some(name) if name != OTHER_USER => Some(name.clone()),
-        Some(_) => None,
+    let auth = AuthMachine::connect(cli.socket.as_deref()).map_err(|e| e.to_string())?;
+    let listed: Vec<Option<String>> = user_list
+        .iter()
+        .map(|name| (name != OTHER_USER).then(|| name.clone()))
+        .collect();
+    let default_user = match listed.get(selected_user) {
+        Some(row) => row.clone(),
         None => remembered_user.clone(),
+    };
+    let recalled = stored
+        .as_mut()
+        .map(|state| signin::recall(state, &config.sessions.state_file))
+        .unwrap_or_default();
+    let (start, default_user) = match verdict {
+        autologin::Verdict::Pause { streak, last_secs } => {
+            vigil_log::say!(
+                "vigil: [t+{}ms] automatic login paused: {streak} session(s) in a row ended within {} s of starting",
+                vigil_core::uptime_ms(),
+                autologin::SHORT_SESSION_SECS
+            );
+            let default_user = resolved.user.clone().or(default_user);
+            let notice = autologin::notice(last_secs, default_user.as_deref());
+            (GreetStart::Paused { notice }, default_user)
+        }
+        autologin::Verdict::Allow { .. } => {
+            let start = match &resolved.user {
+                Some(user) => GreetStart::FixedUser(user.clone()),
+                None if listed.is_empty() => GreetStart::NameStage,
+                None => GreetStart::Listed {
+                    remembered: default_user.is_some() && default_user == remembered_user,
+                },
+            };
+            (start, default_user)
+        }
+    };
+    let (flow, boot) = GreetFlow::new(GreetConfig {
+        start,
+        users: listed,
+        selected_user,
+        default_user,
+        sessions: session_list
+            .iter()
+            .map(|entry| SessionChoice {
+                cmd: entry.cmd.clone(),
+                env: entry.env.clone(),
+            })
+            .collect(),
+        selected_session: initial_session,
+        unprompted_user: recalled.unprompted_user,
+        first_questions: recalled.first_questions,
     });
-    if let Some(state) = &mut stored {
-        signin::seed(&mut auth, state, &config.sessions.state_file);
-    }
-    auth.set_session(
-        session_list[initial_session].cmd.clone(),
-        session_list[initial_session].env.clone(),
-    );
 
     let mut event_loop: EventLoop<App> =
         EventLoop::try_new().map_err(|e| format!("event loop: {e}"))?;
@@ -2279,10 +2250,10 @@ fn run() -> Result<i32, String> {
         layout: Vec::new(),
         input,
         auth,
+        flow,
+        failure: None,
         sessions: session_list,
-        selected_session: initial_session,
         users: user_list,
-        selected_user,
         remember,
         state_file: config.sessions.state_file.clone(),
         state: stored.unwrap_or_default(),
@@ -2352,66 +2323,11 @@ fn run() -> Result<i32, String> {
 
     app.rescan();
     app.refresh_banner();
-    {
-        let mut fan = FanUi {
-            entries: &mut app.entries,
-            snapshot: &mut app.snapshot,
-        };
-        let pause_notice = match verdict {
-            autologin::Verdict::Pause { streak, last_secs } => {
-                vigil_log::say!(
-                    "vigil: [t+{}ms] automatic login paused: {streak} session(s) in a row ended within {} s of starting",
-                    vigil_core::uptime_ms(),
-                    autologin::SHORT_SESSION_SECS
-                );
-                app.state = autologin::record_pause(&app.state, streak);
-                app.state.store(&app.state_file);
-                if let Some(user) = resolved.user.as_deref() {
-                    app.auth.set_default_user(Some(user.to_owned()));
-                }
-                let default_user = resolved.user.clone().or_else(|| {
-                    app.users
-                        .get(app.selected_user)
-                        .filter(|name| name.as_str() != OTHER_USER)
-                        .cloned()
-                        .or_else(|| app.remembered_user.clone())
-                });
-                Some(autologin::notice(last_secs, default_user.as_deref()))
-            }
-            autologin::Verdict::Allow { .. } => None,
-        };
-        if pause_notice.is_some() {
-            log_user(None, "automatic login paused", app.users.len());
-            app.auth.begin(None, &mut fan)
-        } else if let Some(user) = resolved.user.as_deref() {
-            log_user(Some(user), "fixed", app.users.len());
-            app.auth.begin(Some(user), &mut fan)
-        } else if !app.users.is_empty() {
-            let selected = app
-                .users
-                .get(app.selected_user)
-                .filter(|name| name.as_str() != OTHER_USER)
-                .cloned();
-            let why = if selected.is_some() && selected == app.remembered_user {
-                "remembered"
-            } else {
-                "default"
-            };
-            log_user(selected.as_deref(), why, app.users.len());
-            app.auth.select_user(selected.as_deref(), &mut fan)
-        } else {
-            log_user(None, "no user list", app.users.len());
-            app.auth.begin(None, &mut fan)
-        }
-        .map_err(|e| e.to_string())?;
-        if let Some(notice) = pause_notice {
-            fan.show_error(&notice);
-        }
+    if let autologin::Verdict::Pause { streak, .. } = verdict {
+        app.state = autologin::record_pause(&app.state, streak);
+        app.state.store(&app.state_file);
     }
-    app.store_what_auth_learned();
-    if app.auth.is_complete() {
-        app.finish_login(true);
-    }
+    app.greet(boot).map_err(|e| e.to_string())?;
 
     handle
         .insert_source(notifier, |event, _, app: &mut App| {
