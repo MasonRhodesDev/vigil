@@ -92,10 +92,11 @@ fn main() {
         if drew {
             presented += 1;
             wait_for_flip(&device, frame);
+            presenter.vblank();
         }
     }
 
-    assert!(presented > 0, "nothing was ever presented");
+    assert_eq!(presented, FRAMES, "a changed clock did not present");
     vigil_log::out!("{presented}/{FRAMES} frames presented through the shared scene");
 
     let idle = presenter

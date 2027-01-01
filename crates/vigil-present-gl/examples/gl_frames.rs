@@ -135,6 +135,7 @@ fn main() {
             );
             std::thread::sleep(std::time::Duration::from_millis(1));
         }
+        presenter.vblank();
     }
 
     vigil_log::out!("{FRAMES} FRAMES OK (buffer pool held up)");
