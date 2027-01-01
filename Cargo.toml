@@ -54,7 +54,7 @@ slint = { version = "=1.17.1", default-features = false, features = ["std", "com
 slint-interpreter = { version = "=1.17.1", default-features = false, features = ["std", "compat-1-2"] }
 slint-idle-runtime = { git = "https://github.com/MasonRhodesDev/slint-idle-runtime", tag = "v0.2.0" }
 singleton-guard = { git = "https://github.com/MasonRhodesDev/desktop-commons", rev = "43229f9" }
-span-lines = { git = "https://github.com/MasonRhodesDev/desktop-commons", rev = "266121a", features = ["tracing"] }
+span-lines = { git = "https://github.com/MasonRhodesDev/desktop-commons", rev = "47210d169861bbcdad94c5592f904f180cd689b8", features = ["tracing"] }
 tracing = { version = "0.1", default-features = false, features = ["std"] }
 tracing-subscriber = { version = "0.3", default-features = false, features = ["registry", "std"] }
 greetd_ipc = { version = "0.10", features = ["sync-codec"] }

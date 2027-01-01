@@ -4450,7 +4450,7 @@ dependencies = [
 [[package]]
 name = "span-lines"
 version = "0.1.0"
-source = "git+https://github.com/MasonRhodesDev/desktop-commons?rev=266121a#266121a64beeac20e7016d1e1cb11a8a20542721"
+source = "git+https://github.com/MasonRhodesDev/desktop-commons?rev=47210d169861bbcdad94c5592f904f180cd689b8#47210d169861bbcdad94c5592f904f180cd689b8"
 dependencies = [
  "tracing",
  "tracing-core",
@@ -5480,6 +5480,7 @@ dependencies = [
  "libc",
  "slint-idle-runtime",
  "smithay-client-toolkit 0.21.1",
+ "span-lines",
  "tracing",
  "tracing-subscriber",
  "vigil-config",
