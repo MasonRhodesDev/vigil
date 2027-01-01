@@ -1,0 +1,5 @@
+mode = "warning"
+commands = ["preset dual-landscape", "goto locked", "hotplug"]
+expect_mode = "Lock"
+expect_frost = 1.0
+expect_wallpaper = 1.0

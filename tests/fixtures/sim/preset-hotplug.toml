@@ -1,0 +1,3 @@
+mode = "lock"
+commands = ["preset hotplug", "hotplug"]
+expect_mode = "Lock"
