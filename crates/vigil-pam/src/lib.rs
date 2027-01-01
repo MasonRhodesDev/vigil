@@ -5,11 +5,14 @@ use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, mpsc};
 use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
 
 use pam_client::{Context, ConversationHandler, ErrorCode, Flag};
 use vigil_core::{AuthError, AuthEvent, Secret};
 
 pub mod faillock;
+
+const ANSWERED_ATTEMPT_GRACE: Duration = Duration::from_secs(3);
 
 pub fn service_name() -> &'static str {
     if Path::new("/etc/pam.d/vigil-lock").exists() {
@@ -23,6 +26,8 @@ struct Bridge<E: Fn(AuthEvent)> {
     emit: E,
     responses: mpsc::Receiver<Secret>,
     broken: Arc<AtomicBool>,
+    abandoned: Arc<AtomicBool>,
+    answered: bool,
 }
 
 impl<E: Fn(AuthEvent)> Bridge<E> {
@@ -31,7 +36,20 @@ impl<E: Fn(AuthEvent)> Bridge<E> {
             emit,
             responses,
             broken: Arc::default(),
+            abandoned: Arc::default(),
+            answered: false,
         }
+    }
+
+    fn receive(&mut self) -> Option<Secret> {
+        if let Ok(answer) = self.responses.recv() {
+            self.answered = true;
+            return Some(answer);
+        }
+        while self.abandoned.load(Ordering::SeqCst) && !self.answered {
+            std::thread::park();
+        }
+        None
     }
 
     fn ask(&mut self, text: &CStr, secret: bool) -> Result<CString, ErrorCode> {
@@ -44,7 +62,7 @@ impl<E: Fn(AuthEvent)> Bridge<E> {
             broken.store(true, Ordering::SeqCst);
             ErrorCode::CONV_ERR
         };
-        let response = self.responses.recv().map_err(|_| fail())?;
+        let response = self.receive().ok_or_else(&fail)?;
         #[expect(
             clippy::disallowed_methods,
             reason = "credential adapter: pam-client takes the answer as a CString it copies and drops unwiped"
@@ -84,6 +102,8 @@ impl<E: Fn(AuthEvent)> ConversationHandler for Bridge<E> {
 pub struct PamAttempt {
     responses: Option<mpsc::Sender<Secret>>,
     worker: Option<JoinHandle<()>>,
+    abandoned: Arc<AtomicBool>,
+    answered: AtomicBool,
 }
 
 impl PamAttempt {
@@ -97,18 +117,25 @@ impl PamAttempt {
         stack: impl FnOnce(Bridge<&E>) -> Result<(), AuthError> + Send + 'static,
     ) -> Self {
         let (tx, rx) = mpsc::channel();
+        let abandoned = Arc::new(AtomicBool::new(false));
+        let seen_by_worker = abandoned.clone();
         let worker = std::thread::spawn(move || {
-            let result = stack(Bridge::new(&emit, rx));
+            let mut bridge = Bridge::new(&emit, rx);
+            bridge.abandoned = seen_by_worker;
+            let result = stack(bridge);
             emit(AuthEvent::Done(result));
         });
         Self {
             responses: Some(tx),
             worker: Some(worker),
+            abandoned,
+            answered: AtomicBool::new(false),
         }
     }
 
     pub fn respond(&self, text: Secret) {
         if let Some(tx) = &self.responses {
+            self.answered.store(true, Ordering::SeqCst);
             let _ = tx.send(text);
         }
     }
@@ -118,13 +145,33 @@ impl PamAttempt {
     }
 
     pub fn detach(&mut self) {
-        self.responses = None;
+        self.abandon();
         drop(self.worker.take());
+    }
+
+    fn abandon(&mut self) {
+        if self.responses.is_some() {
+            self.abandoned.store(true, Ordering::SeqCst);
+        }
+        self.responses = None;
+    }
+
+    fn let_an_answer_be_judged(&self) {
+        let Some(worker) = &self.worker else { return };
+        let deadline = Instant::now() + ANSWERED_ATTEMPT_GRACE;
+        while self.answered.load(Ordering::SeqCst)
+            && !worker.is_finished()
+            && Instant::now() < deadline
+        {
+            std::thread::sleep(Duration::from_millis(5));
+        }
     }
 }
 
 impl Drop for PamAttempt {
     fn drop(&mut self) {
+        self.abandon();
+        self.let_an_answer_be_judged();
         self.detach();
     }
 }
@@ -177,7 +224,6 @@ mod tests {
     use super::*;
     use std::sync::atomic::AtomicUsize;
     use std::sync::{Arc, Mutex};
-    use std::time::{Duration, Instant};
 
     #[test]
     fn bridge_round_trips_prompt_and_response() {
@@ -292,6 +338,8 @@ mod tests {
                     std::thread::park();
                 }
             })),
+            abandoned: Arc::default(),
+            answered: AtomicBool::new(false),
         };
         let start = std::time::Instant::now();
         drop(attempt);
