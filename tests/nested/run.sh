@@ -15,6 +15,8 @@ PROBE=$TARGET/debug/examples/lock_probe
     exit 2
 }
 
+. "$REPO/tests/nested/tap.sh"
+
 WORK=$(mktemp -d)
 SWAY_PID=
 cleanup() {
@@ -105,7 +107,12 @@ wait_held() {
 probe_state() {
     "$PROBE" >/dev/null 2>&1 && echo 0 || echo $?
 }
-tap() { WAYLAND_DEBUG=1 wtype -s 800 x 2>"$WORK/tap.trace"; }
+tap() {
+    tap_when_focused "$2" "$WORK/$3" "$WORK/tap.trace" || {
+        explain_held_lock "$1"
+        fail "$1: the locker's surface never got the keyboard focus"
+    }
+}
 teardown_check() {
     wait_free "$1"
     sm -t get_version >/dev/null || fail "$1: sway died"
@@ -128,7 +135,7 @@ s1_probe=$(probe_state)
     tail -15 "$WORK/sway.log"
     fail "S1: probe says unlocked after --wait returned 0"
 }
-tap
+tap S1 get_lock_surface s1.trace
 teardown_check S1
 python3 "$REPO/tests/nested/check_trace.py" "$WORK/s1.trace" --expect locked --handoff --locked-to-commit-ms 100 --no-reveal || fail "S1: trace check"
 pass "S1"
@@ -146,7 +153,7 @@ wait $A && rca=0 || rca=$?
 [ "$rca" = 0 ] || fail "S2: warning owner exited $rca"
 [ "$(probe_state)" = 10 ] || fail "S2: session not locked after join"
 python3 "$REPO/tests/nested/check_trace.py" "$WORK/s2a.trace" --expect locked --handoff || fail "S2: trace check"
-tap
+tap S2 get_lock_surface s2a.trace
 teardown_check S2
 pass "S2"
 
@@ -155,7 +162,7 @@ timeout 60 env WAYLAND_DEBUG=1 "$VLOCK" --config "$CFG" --wait --warn 30 2>"$WOR
 A=$!
 wait_held S3
 sleep 1
-tap
+tap S3 get_layer_surface s3.trace
 wait $A && rc=0 || rc=$?
 [ "$rc" = 3 ] || fail "S3: expected exit 3 (cancelled), got $rc"
 python3 "$REPO/tests/nested/check_trace.py" "$WORK/s3.trace" --expect cancelled || fail "S3: trace check"
@@ -167,7 +174,7 @@ sm create_output >/dev/null
 timeout 60 env WAYLAND_DEBUG=1 VIGIL_FRAME_HASH=1 "$VLOCK" --config "$CFG" --wait --warn 2 --grace 300 2>"$WORK/s4.trace" && rc=0 || rc=$?
 [ "$rc" = 0 ] || fail "S4: exited $rc"
 python3 "$REPO/tests/nested/check_trace.py" "$WORK/s4.trace" --expect locked --handoff --first-frame-not-black --outputs 2 || fail "S4: trace check"
-tap
+tap S4 get_lock_surface s4.trace
 wait_free S4
 sm output HEADLESS-2 unplug >/dev/null 2>&1 || echo "  note: sway cannot unplug outputs; leaving HEADLESS-2"
 teardown_check S4
@@ -193,14 +200,14 @@ sleep 2
 python3 "$REPO/tests/nested/check_trace.py" "$WORK/s7b.trace" --expect locked --outputs 2 || fail "S7b: trace check"
 sm output HEADLESS-2 unplug >/dev/null 2>&1 || true
 sleep 1
-tap
+tap S7b get_lock_surface s7b.trace
 teardown_check S7b
 pass "S7b"
 
 echo "S8: --immediate is the pre-0.4 path: no overlay on lock or unlock"
 timeout 30 env WAYLAND_DEBUG=1 "$VLOCK" --config "$CFG" --wait --no-warn --immediate --grace 300 2>"$WORK/s8.trace" || fail "S8: lock failed"
 [ "$(probe_state)" = 10 ] || fail "S8: session not locked"
-tap
+tap S8 get_lock_surface s8.trace
 teardown_check S8
 python3 "$REPO/tests/nested/check_trace.py" "$WORK/s8.trace" --expect locked --no-layer || fail "S8: trace check"
 pass "S8"
@@ -217,7 +224,7 @@ sleep 1
 python3 "$REPO/tests/nested/check_trace.py" "$WORK/s9.trace" --expect locked --outputs 2 || fail "S9: trace check"
 sm output HEADLESS-2 unplug >/dev/null 2>&1 || true
 sleep 1
-tap
+tap S9 get_lock_surface s9.trace
 teardown_check S9
 pass "S9"
 
