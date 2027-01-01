@@ -1,6 +1,6 @@
 focus_is_on() {
-    surface=$(grep -a '<- wl_keyboard@[0-9]*\.\(enter\|leave\),' "$2" | tail -n 1 |
-        sed -n 's/.*\.enter, ([0-9]*, \(wl_surface@[0-9]*\),.*/\1/p')
+    surface=$(grep -a 'wl_keyboard[#@][0-9]*\.\(enter\|leave\)[,(]' "$2" | tail -n 1 |
+        sed -n 's/.*\.enter[,( ]*[0-9]*, \(wl_surface[#@][0-9]*\),.*/\1/p')
     [ -n "$surface" ] && grep -aq -- "-> .*\.$1(.*$surface," "$2"
 }
 
