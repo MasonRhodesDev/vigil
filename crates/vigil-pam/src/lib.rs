@@ -5,11 +5,14 @@ use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, mpsc};
 use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
 
 use pam_client::{Context, ConversationHandler, ErrorCode, Flag};
 use vigil_core::{AuthError, AuthEvent, Secret};
 
 pub mod faillock;
+
+const ANSWERED_ATTEMPT_GRACE: Duration = Duration::from_secs(3);
 
 pub fn service_name() -> &'static str {
     if Path::new("/etc/pam.d/vigil-lock").exists() {
@@ -23,6 +26,8 @@ struct Bridge<E: Fn(AuthEvent)> {
     emit: E,
     responses: mpsc::Receiver<Secret>,
     broken: Arc<AtomicBool>,
+    abandoned: Arc<AtomicBool>,
+    answered: bool,
 }
 
 impl<E: Fn(AuthEvent)> Bridge<E> {
@@ -31,7 +36,20 @@ impl<E: Fn(AuthEvent)> Bridge<E> {
             emit,
             responses,
             broken: Arc::default(),
+            abandoned: Arc::default(),
+            answered: false,
         }
+    }
+
+    fn receive(&mut self) -> Option<Secret> {
+        if let Ok(answer) = self.responses.recv() {
+            self.answered = true;
+            return Some(answer);
+        }
+        while self.abandoned.load(Ordering::SeqCst) && !self.answered {
+            std::thread::park();
+        }
+        None
     }
 
     fn ask(&mut self, text: &CStr, secret: bool) -> Result<CString, ErrorCode> {
@@ -44,7 +62,7 @@ impl<E: Fn(AuthEvent)> Bridge<E> {
             broken.store(true, Ordering::SeqCst);
             ErrorCode::CONV_ERR
         };
-        let response = self.responses.recv().map_err(|_| fail())?;
+        let response = self.receive().ok_or_else(&fail)?;
         #[expect(
             clippy::disallowed_methods,
             reason = "credential adapter: pam-client takes the answer as a CString it copies and drops unwiped"
@@ -84,25 +102,40 @@ impl<E: Fn(AuthEvent)> ConversationHandler for Bridge<E> {
 pub struct PamAttempt {
     responses: Option<mpsc::Sender<Secret>>,
     worker: Option<JoinHandle<()>>,
+    abandoned: Arc<AtomicBool>,
+    answered: AtomicBool,
 }
 
 impl PamAttempt {
     pub fn start(user: &str, emit: impl Fn(AuthEvent) + Send + 'static) -> Self {
-        let (tx, rx) = mpsc::channel();
         let user = user.to_owned();
+        Self::run(emit, move |bridge| authenticate(&user, bridge))
+    }
+
+    fn run<E: Fn(AuthEvent) + Send + 'static>(
+        emit: E,
+        stack: impl FnOnce(Bridge<&E>) -> Result<(), AuthError> + Send + 'static,
+    ) -> Self {
+        let (tx, rx) = mpsc::channel();
+        let abandoned = Arc::new(AtomicBool::new(false));
+        let seen_by_worker = abandoned.clone();
         let worker = std::thread::spawn(move || {
-            let bridge = Bridge::new(&emit, rx);
-            let result = authenticate(&user, bridge);
+            let mut bridge = Bridge::new(&emit, rx);
+            bridge.abandoned = seen_by_worker;
+            let result = stack(bridge);
             emit(AuthEvent::Done(result));
         });
         Self {
             responses: Some(tx),
             worker: Some(worker),
+            abandoned,
+            answered: AtomicBool::new(false),
         }
     }
 
     pub fn respond(&self, text: Secret) {
         if let Some(tx) = &self.responses {
+            self.answered.store(true, Ordering::SeqCst);
             let _ = tx.send(text);
         }
     }
@@ -112,13 +145,33 @@ impl PamAttempt {
     }
 
     pub fn detach(&mut self) {
-        self.responses = None;
+        self.abandon();
         drop(self.worker.take());
+    }
+
+    fn abandon(&mut self) {
+        if self.responses.is_some() {
+            self.abandoned.store(true, Ordering::SeqCst);
+        }
+        self.responses = None;
+    }
+
+    fn let_an_answer_be_judged(&self) {
+        let Some(worker) = &self.worker else { return };
+        let deadline = Instant::now() + ANSWERED_ATTEMPT_GRACE;
+        while self.answered.load(Ordering::SeqCst)
+            && !worker.is_finished()
+            && Instant::now() < deadline
+        {
+            std::thread::sleep(Duration::from_millis(5));
+        }
     }
 }
 
 impl Drop for PamAttempt {
     fn drop(&mut self) {
+        self.abandon();
+        self.let_an_answer_be_judged();
         self.detach();
     }
 }
@@ -169,6 +222,7 @@ fn lockout_aware(user: &str, failure: AuthError) -> AuthError {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::AtomicUsize;
     use std::sync::{Arc, Mutex};
 
     #[test]
@@ -284,6 +338,8 @@ mod tests {
                     std::thread::park();
                 }
             })),
+            abandoned: Arc::default(),
+            answered: AtomicBool::new(false),
         };
         let start = std::time::Instant::now();
         drop(attempt);
@@ -292,6 +348,126 @@ mod tests {
             "drop blocked for {:?}",
             start.elapsed()
         );
+    }
+
+    struct FailureCounter {
+        attempt: PamAttempt,
+        asked: mpsc::Receiver<AuthEvent>,
+        failures: Arc<AtomicUsize>,
+    }
+
+    impl FailureCounter {
+        fn start(questions: usize) -> Self {
+            let failures: Arc<AtomicUsize> = Arc::default();
+            let recorded = failures.clone();
+            let (events, asked) = mpsc::channel();
+            let attempt = PamAttempt::run(
+                move |event| drop(events.send(event)),
+                move |mut bridge| {
+                    let mut right = true;
+                    for _ in 0..questions {
+                        let answer = bridge.prompt_echo_off(c"Password:");
+                        std::thread::sleep(Duration::from_millis(100));
+                        right &= answer.is_ok_and(|typed| typed.as_c_str() == c"right");
+                    }
+                    if right {
+                        return Ok(());
+                    }
+                    recorded.fetch_add(1, Ordering::SeqCst);
+                    Err(AuthError::Denied("no".into()))
+                },
+            );
+            let counter = Self {
+                attempt,
+                asked,
+                failures,
+            };
+            counter.wait_for_question();
+            counter
+        }
+
+        fn wait_for_question(&self) {
+            let event = self.asked.recv_timeout(Duration::from_secs(10)).unwrap();
+            assert!(matches!(event, AuthEvent::Prompt { .. }), "{event:?}");
+        }
+
+        fn after_the_lock_dies(self) -> usize {
+            drop(self.attempt);
+            self.failures.load(Ordering::SeqCst)
+        }
+
+        fn recorded_in_time(failures: &AtomicUsize) -> usize {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while failures.load(Ordering::SeqCst) == 0 && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            failures.load(Ordering::SeqCst)
+        }
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore = "leaves a parked thread behind by design")]
+    fn a_lock_that_dies_or_opens_at_an_unanswered_prompt_records_no_failure() {
+        for end in [drop::<PamAttempt>, |mut attempt: PamAttempt| {
+            attempt.detach();
+        }] {
+            let FailureCounter {
+                attempt,
+                failures,
+                asked: _asked,
+            } = FailureCounter::start(1);
+            end(attempt);
+            std::thread::sleep(Duration::from_millis(500));
+            assert_eq!(failures.load(Ordering::SeqCst), 0);
+        }
+    }
+
+    #[test]
+    fn a_wrong_answer_is_recorded_while_the_lock_lives() {
+        let counter = FailureCounter::start(1);
+        counter.attempt.respond("wrong".into());
+        assert_eq!(FailureCounter::recorded_in_time(&counter.failures), 1);
+    }
+
+    #[test]
+    fn a_wrong_answer_is_recorded_before_a_dying_lock_goes() {
+        let counter = FailureCounter::start(1);
+        counter.attempt.respond("wrong".into());
+        assert_eq!(counter.after_the_lock_dies(), 1);
+    }
+
+    #[test]
+    fn a_wrong_answer_is_recorded_when_the_lock_dies_at_the_next_question() {
+        let counter = FailureCounter::start(2);
+        counter.attempt.respond("wrong".into());
+        counter.wait_for_question();
+        assert_eq!(counter.after_the_lock_dies(), 1);
+    }
+
+    #[test]
+    fn a_right_answer_is_never_recorded() {
+        let counter = FailureCounter::start(1);
+        counter.attempt.respond("right".into());
+        assert_eq!(counter.after_the_lock_dies(), 0);
+    }
+
+    #[test]
+    fn a_cancelled_question_is_still_recorded() {
+        let mut counter = FailureCounter::start(1);
+        counter.attempt.cancel();
+        assert_eq!(FailureCounter::recorded_in_time(&counter.failures), 1);
+    }
+
+    #[test]
+    fn a_cancelled_question_is_still_recorded_when_the_lock_dies_at_once() {
+        let FailureCounter {
+            mut attempt,
+            failures,
+            asked: _asked,
+        } = FailureCounter::start(1);
+        attempt.cancel();
+        drop(attempt);
+        assert_eq!(FailureCounter::recorded_in_time(&failures), 1);
     }
 
     #[test]
