@@ -246,9 +246,12 @@ python3 "$REPO/tests/nested/check_trace.py" "$WORK/s10.trace" --expect locked --
 teardown_check S10
 pass "S10"
 
+own_lines() { grep -av '^\[' "$1"; }
+keys_received() { grep -ac '<- wl_keyboard@[0-9]*\.key,' "$1" || true; }
+
 for detail in session frames; do
 echo "S11: typing into the lock writes nothing to the log at SPAN_LINES=$detail"
-timeout 60 env SPAN_LINES="$detail" "$VLOCK" --config "$CFG" --no-warn 2>"$WORK/s11.log" &
+timeout 90 env WAYLAND_DEBUG=1 SPAN_LINES="$detail" "$VLOCK" --config "$CFG" --no-warn 2>"$WORK/s11.log" &
 A=$!
 i=0
 while ! grep -q 'session locked' "$WORK/s11.log" 2>/dev/null; do
@@ -257,14 +260,19 @@ while ! grep -q 'session locked' "$WORK/s11.log" 2>/dev/null; do
     sleep 0.1
 done
 sleep 2
-before=$(wc -l <"$WORK/s11.log")
-wtype -s 800 -d 120 "made up words"
-sleep 1
-after=$(wc -l <"$WORK/s11.log")
-echo "  log lines before typing: $before, after: $after"
+before=$(own_lines "$WORK/s11.log" | wc -l)
+i=0
+while [ "$(keys_received "$WORK/s11.log")" -lt 26 ]; do
+    i=$((i + 1))
+    [ $i -gt 5 ] && fail "S11: the typing never reached the locker, so the scenario proves nothing"
+    wtype -s 800 -d 120 "made up words"
+    sleep 1
+done
+after=$(own_lines "$WORK/s11.log" | wc -l)
+echo "  key events received: $(keys_received "$WORK/s11.log"), log lines before typing: $before, after: $after"
 [ "$after" = "$before" ] || {
-    tail -n "+$((before + 1))" "$WORK/s11.log"
-    fail "S11: typing 13 characters wrote $((after - before)) log lines"
+    own_lines "$WORK/s11.log" | tail -n "+$((before + 1))"
+    fail "S11: typing wrote $((after - before)) log lines"
 }
 LOCKER=$(pgrep -P "$A") || fail "S11: no locker under timeout"
 kill -TERM "$LOCKER"
