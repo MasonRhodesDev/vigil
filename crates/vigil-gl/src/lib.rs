@@ -474,13 +474,6 @@ impl vigil_core::RenderBackend for GlBackend {
         if !key.cursor_visible {
             key.pointer = (0.0, 0.0);
         }
-        if std::env::var_os("VIGIL_DEBUG_FRAMES").is_some() {
-            vigil_log::say!(
-                "vigil-gl: dirty={scene_dirty} force={} view_changed={}",
-                self.force,
-                self.last != Some(key)
-            );
-        }
         if !self.force && !scene_dirty && self.last == Some(key) {
             return false;
         }
