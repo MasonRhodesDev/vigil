@@ -428,13 +428,18 @@ fn recorded(work: impl FnOnce()) -> Vec<&'static str> {
 #[test]
 fn typing_into_the_lock_records_nothing_at_any_detail() {
     let mut h = Harness::new();
-    h.lock_surface();
-    h.app.tick();
+    let lock = h.lock_surface();
+    h.change();
+    let committing = recorded(|| h.app.tick());
+    assert!(
+        committing.contains(&"frame.present") && committing.contains(&"flow.wait"),
+        "frames before the lock are still recorded: {committing:?}"
+    );
     h.app.raise(FlowEvent::LockConfirmed);
     h.app.tick();
     assert_eq!(h.app.flow.phase(), FlowPhase::Locked);
 
-    let idle = recorded(|| h.app.tick());
+    let shown = h.commits(lock);
     for letter in "made up words".chars() {
         for pressed in [true, false] {
             let typed = recorded(|| {
@@ -443,11 +448,14 @@ fn typing_into_the_lock_records_nothing_at_any_detail() {
                     utf8: pressed.then(|| letter.to_string().as_str().into()),
                     pressed,
                 });
+                h.change();
+                std::thread::sleep(FRAME);
                 h.app.tick();
             });
-            assert_eq!(typed, idle, "a key left a record of its own");
+            assert!(typed.is_empty(), "a key left a record: {typed:?}");
         }
     }
+    assert!(h.commits(lock) > shown, "no key repainted the panel");
     assert_eq!(h.app.flow.phase(), FlowPhase::Locked);
 
     let unlock = recorded(|| {
