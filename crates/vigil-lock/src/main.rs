@@ -33,7 +33,25 @@ struct Cli {
     wait: bool,
     warning_ms: Option<u64>,
     immediate: bool,
+    help: bool,
 }
+
+const USAGE: &str = "\
+usage: vigil-lock [OPTIONS]
+  --user NAME        account to authenticate, by default USER or LOGNAME
+  --config PATH      configuration file
+  --theme PATH       theme file or directory
+  --background PATH  background image
+  --bg-mode MODE     stretch, fill, fit, center or tile
+  --grace SECONDS    how long after the lock a key or click unlocks without a password
+  --ready-fd FD      open pipe or socket to signal once the session is locked
+  --wait             detach, and return once the session is locked
+  --daemonize        same as --wait
+  --warn TIME        cancelable warning before the lock, in seconds when bare,
+                     or with an s or ms suffix, so 10, 10s and 10000ms are the same
+  --no-warn          lock without the cancelable warning
+  --immediate        skip the lock and unlock transitions
+  -h, --help         print this help";
 
 fn clock_interval(format: &str) -> Duration {
     let mut chars = format.chars();
@@ -50,6 +68,9 @@ fn clock_interval(format: &str) -> Duration {
 
 fn parse_cli() -> Result<Cli, String> {
     let mut cli = parse_cli_from(std::env::args().skip(1))?;
+    if cli.help {
+        return Ok(cli);
+    }
     cli.user = Some(resolve_user(
         cli.user.take(),
         std::env::var("USER").ok(),
@@ -70,6 +91,7 @@ fn parse_cli_from(args: impl IntoIterator<Item = String>) -> Result<Cli, String>
         wait: false,
         warning_ms: None,
         immediate: false,
+        help: false,
     };
     let mut args = args.into_iter();
     while let Some(arg) = args.next() {
@@ -95,17 +117,31 @@ fn parse_cli_from(args: impl IntoIterator<Item = String>) -> Result<Cli, String>
                 cli.ready_fd = Some(adopt_ready_fd(&v)?);
             }
             "--wait" | "--daemonize" => cli.wait = true,
-            "--warn" => {
-                let v = value("--warn")?;
-                let seconds: f64 = v.parse().map_err(|_| format!("bad --warn {v}"))?;
-                cli.warning_ms = Some((seconds.max(0.0) * 1000.0).round() as u64);
-            }
+            "--warn" => cli.warning_ms = Some(parse_warning_ms(&value("--warn")?)?),
             "--no-warn" => cli.warning_ms = Some(0),
             "--immediate" => cli.immediate = true,
+            "-h" | "--help" => {
+                cli.help = true;
+                return Ok(cli);
+            }
             other => return Err(format!("unknown argument {other}")),
         }
     }
     Ok(cli)
+}
+
+fn parse_warning_ms(value: &str) -> Result<u64, String> {
+    let (number, unit_ms) = if let Some(number) = value.strip_suffix("ms") {
+        (number, 1.0)
+    } else {
+        (value.strip_suffix('s').unwrap_or(value), 1000.0)
+    };
+    match number.parse::<f64>() {
+        Ok(number) if number.is_finite() => Ok((number.max(0.0) * unit_ms).round() as u64),
+        _ => Err(format!(
+            "bad --warn \"{value}\", expected seconds like 4 or 4s, or milliseconds like 4000ms"
+        )),
+    }
 }
 
 fn apply_cli_to_config(cli: &Cli, config: &mut Config) {
@@ -1596,6 +1632,12 @@ fn main() {
             span_lines::exit(2);
         }
     };
+    if cli.help {
+        for line in USAGE.lines() {
+            vigil_log::say!("{line}");
+        }
+        span_lines::exit(0);
+    }
     if cli.wait {
         detach_and_wait_for_lock(cli.ready_fd.take());
     }
@@ -2226,6 +2268,62 @@ mod tests {
             ["--warn", "10"]
         );
     }
+
+    fn warning_ms(value: &str) -> Result<Option<u64>, String> {
+        parse_cli_from(["--warn".to_owned(), value.to_owned()]).map(|cli| cli.warning_ms)
+    }
+
+    #[test]
+    fn warn_takes_seconds_or_milliseconds_and_a_bare_number_is_seconds() {
+        for (value, expected) in [
+            ("4s", 4000),
+            ("4000ms", 4000),
+            ("4", 4000),
+            ("1.5", 1500),
+            ("1.5s", 1500),
+            ("1500ms", 1500),
+            ("0.4ms", 0),
+        ] {
+            assert_eq!(warning_ms(value), Ok(Some(expected)), "{value}");
+        }
+    }
+
+    #[test]
+    fn warn_keeps_the_bare_seconds_that_idle_scripts_send() {
+        for (value, expected) in [("0", 0), ("10", 10_000), ("120", 120_000)] {
+            assert_eq!(warning_ms(value), Ok(Some(expected)), "{value}");
+        }
+    }
+
+    #[test]
+    fn a_negative_warn_locks_with_no_warning() {
+        for value in ["-5", "-5s", "-5ms"] {
+            assert_eq!(warning_ms(value), Ok(Some(0)), "{value}");
+        }
+    }
+
+    #[test]
+    fn warn_refuses_what_is_not_a_finite_number_with_a_known_unit() {
+        for value in [
+            "", "s", "ms", "abc", "4m", "4S", "4 s", "4sms", "inf", "infs", "nan",
+        ] {
+            let refused = warning_ms(value).unwrap_err();
+            assert!(refused.contains(&format!("\"{value}\"")), "{refused}");
+        }
+    }
+
+    #[test]
+    fn the_detached_child_reads_the_same_warning_as_its_parent() {
+        for (value, expected) in [("10", 10_000), ("4s", 4000), ("4000ms", 4000)] {
+            let args = ["--wait", "--warn", value].map(str::to_owned);
+            let parent = parse_cli_from(args.clone()).unwrap();
+            let child = parse_cli_from(daemon_child_args(args)).unwrap();
+            assert_eq!(parent.warning_ms, Some(expected), "{value}");
+            assert_eq!(child.warning_ms, Some(expected), "{value}");
+            assert!(parent.wait && !child.wait, "{value}");
+        }
+    }
+
     #[test]
     fn background_worker_wakes_and_reuses_rendered_pixels() {
         let path = std::env::temp_dir().join(format!(

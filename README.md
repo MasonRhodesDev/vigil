@@ -252,7 +252,9 @@ restart of the unit that ran `vigil-lock --wait` leaves the lock in place.
 Without a user manager, or when the move fails or takes longer than 2 s, the
 session still locks, the locker stays in the launcher's cgroup, and
 `vigil-lock` says so on stderr. `vigil-lock --warn 10`
-presents a cancelable, capture-free idle warning before locking. It requests `ext-background-effect-v1` blur when available and uses a
+presents a cancelable, capture-free idle warning before locking. A bare number
+is seconds, so `10s` and `10000ms` mean the same as `10`. The warning
+requests `ext-background-effect-v1` blur when available and uses a
 tint-only fallback otherwise. Activity before commitment exits 3. `--no-warn`,
 manual lock, and suspend paths run a short **non-cancelable** frost transition
 instead (`[lock.transition]`, default 400 ms; input is ignored and hotplug
