@@ -60,10 +60,11 @@ use wayland_protocols::wp::viewporter::client::{
     wp_viewport::WpViewport, wp_viewporter::WpViewporter,
 };
 
+use span_lines::tracing_layer::SENSITIVE;
 use vigil_config::Lock;
 use vigil_core::{FrameTarget, InputEvent, KeyText, OutputId, OutputInfo};
 pub use vigil_flow::LockOutcome;
-use vigil_flow::{FlowCmd, FlowEvent, LockFlow, Now, Signal};
+use vigil_flow::{FlowCmd, FlowEvent, FlowPhase, LockFlow, Now, Signal};
 
 mod hyprland_surface;
 use hyprland_surface::hyprland_surface_manager_v1::HyprlandSurfaceManagerV1;
@@ -459,7 +460,21 @@ fn exit_session<S: LockSession>(
     session.flow_command(&FlowCmd::Exit(outcome));
 }
 
+fn phase_span(root: &tracing::Span, phase: FlowPhase) -> tracing::Span {
+    tracing::info_span!(
+        target: "vigil",
+        parent: root.id(),
+        "flow.phase",
+        { SENSITIVE } = true,
+        phase = %phase
+    )
+}
+
 impl<S: LockSession> App<S> {
+    fn takes_password(&self) -> bool {
+        self.flow.phase() == FlowPhase::Locked
+    }
+
     fn deliver_input(&mut self, event: InputEvent) {
         self.raise(FlowEvent::Input(event));
     }
@@ -546,12 +561,7 @@ impl<S: LockSession> App<S> {
                         from = %from,
                         to = %to
                     );
-                    self.phase_span = Some(tracing::info_span!(
-                        target: "vigil",
-                        parent: self.root_span.id(),
-                        "flow.phase",
-                        phase = %to
-                    ));
+                    self.phase_span = Some(phase_span(&self.root_span, to));
                 }
                 FlowCmd::Exit(outcome) => {
                     exit_session(&mut self.session, &mut self.outcome, outcome)
@@ -902,6 +912,7 @@ impl<S: LockSession> App<S> {
         let surface_opacity = self.entries[idx].opacity.is_some();
         let is_reveal = self.entries[idx].role.is_reveal();
         let role = self.entries[idx].role.name();
+        let takes_password = self.takes_password();
         let Some(pool) = self.entries[idx].pool.as_mut() else {
             vigil_log::say!("vigil-lock: output {id:?}: no shm pool ({w}x{h})");
             self.schedule_present_retry(idx, now);
@@ -912,13 +923,15 @@ impl<S: LockSession> App<S> {
             return;
         }
         self.metrics.record_buffer_acquire();
-        let frame_span = tracing::debug_span!(
-            target: "vigil",
-            "frame.present",
-            output = id.0,
-            forced = force
-        )
-        .entered();
+        let frame_span = (!takes_password).then(|| {
+            tracing::debug_span!(
+                target: "vigil",
+                "frame.present",
+                output = id.0,
+                forced = force
+            )
+            .entered()
+        });
         let stride = w as usize * 4;
         let format = if overlay {
             wl_shm::Format::Argb8888
@@ -1068,15 +1081,17 @@ impl<S: LockSession> App<S> {
         if self.outcome.is_some() {
             return;
         }
-        tracing::event!(
-            name: "flow.wait",
-            target: "vigil",
-            tracing::Level::DEBUG,
-            wait_ms = self
-                .flow
-                .next_wake()
-                .map_or(-1i64, |d| d.as_millis() as i64)
-        );
+        if !self.takes_password() {
+            tracing::event!(
+                name: "flow.wait",
+                target: "vigil",
+                tracing::Level::DEBUG,
+                wait_ms = self
+                    .flow
+                    .next_wake()
+                    .map_or(-1i64, |d| d.as_millis() as i64)
+            );
+        }
         let _ = self.dirty.take_all();
         self.present_all(std::time::Instant::now());
         if !self.unlock_sent && self.reveal_entries_all_committed() {
@@ -1301,6 +1316,7 @@ pub fn run_with_lock<S: LockSession + 'static>(
     let root = tracing::info_span!(
         target: "vigil",
         "lock.session",
+        { SENSITIVE } = true,
         version = env!("CARGO_PKG_VERSION"),
         outcome = tracing::field::Empty,
         error = tracing::field::Empty
@@ -1358,13 +1374,8 @@ impl<S: LockSession + 'static> App<S> {
             &policy,
             warning_ms_override,
         );
-        let pre_lock_overlays = flow.phase() == vigil_flow::FlowPhase::PreLock;
-        let phase_span = Some(tracing::info_span!(
-            target: "vigil",
-            parent: runtime.root.id(),
-            "flow.phase",
-            phase = %flow.phase()
-        ));
+        let pre_lock_overlays = flow.phase() == FlowPhase::PreLock;
+        let phase_span = Some(phase_span(&runtime.root, flow.phase()));
         let compositor_proxy: wl_compositor::WlCompositor =
             globals.bind(qh, 1..=6, ()).map_err(err)?;
         let app = App {
@@ -1482,7 +1493,8 @@ fn run_with_lock_body<S: LockSession + 'static>(
     let metrics_at_start = app.metrics.snapshot();
     while app.outcome.is_none() && app.error.is_none() {
         let timeout = app.next_timeout(std::time::Instant::now());
-        let _iteration = tracing::debug_span!(target: "vigil", "loop.iteration").entered();
+        let _iteration = (!app.takes_password())
+            .then(|| tracing::debug_span!(target: "vigil", "loop.iteration").entered());
         event_loop.dispatch(timeout, &mut app).map_err(err)?;
         app.wake.acknowledge();
         app.metrics.record_wake();
