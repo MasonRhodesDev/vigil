@@ -16,6 +16,7 @@ smithay = { workspace = true, features = ["backend_egl", "backend_gbm", "backend
 gbm = { version = "0.18", default-features = false, features = ["drm-support"] }
 
 [dev-dependencies]
+vigil-theme = { path = "../vigil-theme" }
 image.workspace = true
 slint-interpreter.workspace = true
 drm = "0.14"

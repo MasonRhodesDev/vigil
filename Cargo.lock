@@ -5235,6 +5235,7 @@ dependencies = [
  "smithay",
  "vigil-core",
  "vigil-log",
+ "vigil-theme",
 ]
 
 [[package]]

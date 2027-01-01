@@ -24,6 +24,8 @@ PROBE=$TARGET/debug/examples/lock_probe
     exit 2
 }
 
+. "$REPO/tests/nested/tap.sh"
+
 # No account by this name exists, so no keystroke here counts against one.
 GHOST=vigil-attack-ghost
 WORK=$(mktemp -d)
@@ -134,7 +136,7 @@ gone() {
     done
 }
 lock() {
-    timeout 40 "$VLOCK" --config "$CFG" --user "$GHOST" --wait --no-warn "$@" 2>>"$WORK/lock.log"
+    WAYLAND_DEBUG=${TRACED:-0} timeout 40 "$VLOCK" --config "$CFG" --user "$GHOST" --wait --no-warn "$@" 2>>"$WORK/lock.log"
 }
 held_by_a_live_client() {
     "$PROBE" >/dev/null 2>&1 && rc=0 || rc=$?
@@ -259,11 +261,12 @@ echo "A8: an unlock racing a new lock"
 # A reveal keeps the unlocking client alive long enough to race it.
 printf '[lock.transition]\nwallpaper_out_ms = 1500\n' >"$WORK/reveal.toml"
 for after in 0 0.1 0.3 0.6 1.0 1.4 1.8; do
-    CFG=$WORK/reveal.toml lock --grace 300 || fail "A8: lock failed"
+    : >"$WORK/lock.log"
+    CFG=$WORK/reveal.toml TRACED=1 lock --grace 300 || fail "A8: lock failed"
     first=$(locker)
     unlocks=$(grep -ac 'from=Locked to=RevealPending' "$WORK/lock.log" || true)
-    # wtype's keymap needs a moment to reach the client before the key counts.
-    wtype -s 800 x
+    tap_when_focused get_lock_surface "$WORK/lock.log" "$WORK/tap.trace" ||
+        fail "A8: the lock surface never got the keyboard focus"
     i=0
     while [ "$(grep -ac 'from=Locked to=RevealPending' "$WORK/lock.log" || true)" = "$unlocks" ]; do
         i=$((i + 1))
