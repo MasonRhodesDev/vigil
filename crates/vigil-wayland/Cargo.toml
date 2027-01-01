@@ -22,5 +22,8 @@ wayland-protocols.workspace = true
 wayland-scanner.workspace = true
 wayland-backend.workspace = true
 
+[dev-dependencies]
+tracing-subscriber.workspace = true
+
 [lints]
 workspace = true
