@@ -62,11 +62,35 @@ SOCK=$XDG_RUNTIME_DIR/vigil-lock-$WAYLAND_DISPLAY.sock
 fail() { echo "FAIL: $*"; exit 1; }
 pass() { echo "  ok: $*"; }
 
+show() {
+    echo "--- $1 diag: $2"
+    sed 's/^/    /'
+}
+explain_held_lock() {
+    inode=$(stat -c %i "$LOCKFILE")
+    grep ":$inode " /proc/locks | show "$1" "holders of the singleton, from /proc/locks"
+    pgrep -f "$VLOCK" | while read -r pid; do
+        ps -L -o pid,tid,etimes,stat,wchan:24,comm -p "$pid" || true
+    done | show "$1" "locker threads"
+    for trace in "$WORK/$(echo "$1" | tr S s)"*.trace; do
+        [ -e "$trace" ] || continue
+        name=$(basename "$trace")
+        grep -a 'wl_seat\|wl_keyboard\|ext_session_lock' "$trace" | tail -40 | show "$1" "$name, seat, keyboard and lock protocol"
+        grep -av '^\[' "$trace" | tail -30 | show "$1" "$name, locker messages"
+        grep -a '^\[' "$trace" | tail -12 | show "$1" "$name, last protocol lines"
+    done
+    [ ! -e "$WORK/tap.trace" ] || tail -40 "$WORK/tap.trace" | show "$1" "last tap, wtype protocol"
+    tail -30 "$WORK/sway.log" | show "$1" "sway log"
+    echo "$(probe_state)" | show "$1" "probe exit, 0=unlocked 10=locked 2=probe error"
+}
 wait_free() {
     i=0
     while ! flock -n "$LOCKFILE" true 2>/dev/null; do
         i=$((i + 1))
-        [ $i -gt 100 ] && fail "$1: locker never released the singleton (issue #49 regression)"
+        [ $i -gt 100 ] && {
+            explain_held_lock "$1"
+            fail "$1: locker never released the singleton (issue #49 regression)"
+        }
         sleep 0.1
     done
 }
@@ -81,7 +105,7 @@ wait_held() {
 probe_state() {
     "$PROBE" >/dev/null 2>&1 && echo 0 || echo $?
 }
-tap() { wtype -s 800 x; }
+tap() { WAYLAND_DEBUG=1 wtype -s 800 x 2>"$WORK/tap.trace"; }
 teardown_check() {
     wait_free "$1"
     sm -t get_version >/dev/null || fail "$1: sway died"
