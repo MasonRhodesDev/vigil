@@ -4,6 +4,7 @@ REPO=$(cd "$(dirname "$0")/../.." && pwd)
 
 command -v sway >/dev/null 2>&1 || { echo "SKIP: sway not installed"; exit 0; }
 command -v wtype >/dev/null 2>&1 || { echo "SKIP: wtype not installed"; exit 0; }
+command -v flock >/dev/null 2>&1 || { echo "SKIP: flock (util-linux) not installed"; exit 0; }
 command -v systemd-run >/dev/null 2>&1 || { echo "SKIP: systemd-run not installed"; exit 0; }
 command -v python3 >/dev/null 2>&1 || { echo "SKIP: python3 not installed"; exit 0; }
 systemctl --user show-environment >/dev/null 2>&1 || {
@@ -54,9 +55,22 @@ XDG_RUNTIME_DIR=$HOST_RUNTIME systemd-run --user --collect --quiet --unit="$UNIT
         --setenv=TRACEPARENT='$TP' \
         -- '$VLOCK' --warn 4000" >/dev/null 2>&1
 
-sleep 1.5
-WAYLAND_DISPLAY=$NESTED_WD wtype -s 800 x 2>/dev/null || true
-sleep 3
+locker_runs() { ! flock -n "$NESTED_RUNTIME/vigil-lock-$NESTED_WD.lock" true 2>/dev/null; }
+
+i=0
+until locker_runs; do
+    i=$((i + 1))
+    [ $i -gt 100 ] && { echo "FAIL: the locker never started"; exit 1; }
+    sleep 0.1
+done
+i=0
+while locker_runs; do
+    i=$((i + 1))
+    [ $i -gt 5 ] && { echo "FAIL: no key press ended the warning"; exit 1; }
+    WAYLAND_DISPLAY=$NESTED_WD wtype -s 800 x 2>/dev/null || true
+    sleep 1
+done
+sleep 2
 
 XDG_RUNTIME_DIR=$HOST_RUNTIME journalctl --user --since "-2 min" -o json \
     _COMM=vigil-lock > "$WORK/journal.json" 2>/dev/null || true

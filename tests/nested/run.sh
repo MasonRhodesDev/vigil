@@ -247,7 +247,7 @@ teardown_check S10
 pass "S10"
 
 own_lines() { grep -av '^\[' "$1"; }
-keys_received() { grep -ac '<- wl_keyboard@[0-9]*\.key,' "$1" || true; }
+keys_received() { grep -ac 'wl_keyboard[#@][0-9]*\.key[,(]' "$1" || true; }
 
 for detail in session frames; do
 echo "S11: typing into the lock writes nothing to the log at SPAN_LINES=$detail"
