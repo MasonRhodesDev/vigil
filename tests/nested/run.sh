@@ -246,6 +246,32 @@ python3 "$REPO/tests/nested/check_trace.py" "$WORK/s10.trace" --expect locked --
 teardown_check S10
 pass "S10"
 
+echo "S11: typing into the lock writes nothing to the log"
+timeout 60 "$VLOCK" --config "$CFG" --no-warn 2>"$WORK/s11.log" &
+A=$!
+i=0
+while ! grep -q 'session locked' "$WORK/s11.log" 2>/dev/null; do
+    i=$((i + 1))
+    [ $i -gt 100 ] && fail "S11: the locker never got locked"
+    sleep 0.1
+done
+sleep 2
+before=$(wc -l <"$WORK/s11.log")
+wtype -s 800 -d 120 "made up words"
+sleep 1
+after=$(wc -l <"$WORK/s11.log")
+echo "  log lines before typing: $before, after: $after"
+[ "$after" = "$before" ] || {
+    tail -n "+$((before + 1))" "$WORK/s11.log"
+    fail "S11: typing 13 characters wrote $((after - before)) log lines"
+}
+LOCKER=$(pgrep -P "$A") || fail "S11: no locker under timeout"
+kill -TERM "$LOCKER"
+wait $A && rc=0 || rc=$?
+[ "$rc" = 143 ] || fail "S11: expected exit 143 (128 + SIGTERM), got $rc"
+teardown_check S11
+pass "S11"
+
 echo "S5: no capture global was bound in any scenario"
 for t in "$WORK"/s*.trace; do
     python3 "$REPO/tests/nested/check_trace.py" "$t" --no-capture-only || fail "S5: capture bind in $t"
