@@ -119,9 +119,9 @@ fn err(e: impl std::fmt::Display) -> LockError {
     LockError(e.to_string())
 }
 
-fn flow_event_kind(event: &FlowEvent) -> &'static str {
-    match event {
-        FlowEvent::Input(_) => "Input",
+fn recorded_kind(event: &FlowEvent) -> Option<&'static str> {
+    Some(match event {
+        FlowEvent::Input(_) => return None,
         FlowEvent::PointerEnter { .. } => "PointerEnter",
         FlowEvent::OutputAdded => "OutputAdded",
         FlowEvent::OutputGone => "OutputGone",
@@ -139,7 +139,7 @@ fn flow_event_kind(event: &FlowEvent) -> &'static str {
         FlowEvent::Terminate(Signal::Terminate) => "Terminate:SIGTERM",
         FlowEvent::Tick => "Tick",
         _ => "other",
-    }
+    })
 }
 
 enum SurfaceRole {
@@ -417,6 +417,15 @@ struct App<S: LockSession + 'static> {
     root_span: tracing::Span,
     phase_span: Option<tracing::Span>,
     protocol_events: Vec<FlowEvent>,
+    slowest_present: Option<Present>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+struct Present {
+    took: Duration,
+    render: Duration,
+    commit: Duration,
+    output: OutputId,
 }
 
 // A key released after the keyboard left is never reported, so a held Ctrl
@@ -988,14 +997,12 @@ impl<S: LockSession> App<S> {
         self.entries[idx].pacer.committed(now);
         self.entries[idx].retry = None;
         let commit_elapsed = commit_started.elapsed();
-        if render_elapsed >= Duration::from_millis(8) || commit_elapsed >= Duration::from_millis(8)
-        {
-            vigil_log::say!(
-                "vigil-lock: output {id:?} present: render {:?}, commit {:?}",
-                render_elapsed,
-                commit_elapsed
-            );
-        }
+        self.slowest_present = self.slowest_present.max(Some(Present {
+            took: render_elapsed + commit_elapsed,
+            render: render_elapsed,
+            commit: commit_elapsed,
+            output: id,
+        }));
         drop(frame_span);
         if frame_hash_enabled()
             && let Some(pool) = self.entries[idx].pool.as_mut()
@@ -1042,12 +1049,14 @@ impl<S: LockSession> App<S> {
             .chain(self.session.poll_events())
             .collect();
         for event in events {
-            tracing::event!(
-                name: "flow.input",
-                target: "vigil",
-                tracing::Level::INFO,
-                kind = flow_event_kind(&event)
-            );
+            if let Some(kind) = recorded_kind(&event) {
+                tracing::event!(
+                    name: "flow.input",
+                    target: "vigil",
+                    tracing::Level::INFO,
+                    kind = kind
+                );
+            }
             let cmds = self.flow.step(self.now(), event);
             self.run(cmds);
             if self.outcome.is_some() {
@@ -1400,6 +1409,7 @@ impl<S: LockSession + 'static> App<S> {
             root_span: runtime.root,
             phase_span,
             protocol_events: Vec::new(),
+            slowest_present: None,
         };
         Ok((app, boot_cmds))
     }
@@ -1480,6 +1490,14 @@ fn run_with_lock_body<S: LockSession + 'static>(
     }
     app.phase_span = None;
     report_idle_cost(&metrics_at_start, &app.metrics, started);
+    if let Some(slowest) = app.slowest_present {
+        vigil_log::say!(
+            "vigil-lock: slowest present: output {:?}, render {:?}, commit {:?}",
+            slowest.output,
+            slowest.render,
+            slowest.commit
+        );
+    }
     if matches!(app.outcome, Some(LockOutcome::Terminated(_)))
         && let Some(lock) = app.lock.take()
     {
