@@ -225,7 +225,7 @@ class Fence(Scratch):
         self.assertRefused("fence", "crates/vigil-pam/src/lib.rs root-attribute")
 
     def test_an_example_root_needs_the_attribute(self):
-        self.replace("crates/vigil-gl/examples/gl_smoke.rs", "#![deny(unsafe_code)]\n", "")
+        self.replace("crates/vigil-gl/examples/gl_smoke.rs", "#![forbid(unsafe_code)]\n", "")
         self.assertRefused("fence", "crates/vigil-gl/examples/gl_smoke.rs root-attribute")
 
     def test_a_target_outside_crates_is_refused(self):
@@ -349,8 +349,8 @@ class Fence(Scratch):
         self.assertRefused("fence", "crates/vigil/src/main.rs panic-hook")
 
     def test_a_shrink_must_lower_the_baseline(self):
-        self.replace("crates/vigil-gl/examples/gl_modeset.rs", "let bo = unsafe {", "let bo = {")
-        out = self.assertRefused("fence", "crates/vigil-gl/examples/gl_modeset.rs unsafe")
+        self.replace("crates/vigil-gl/examples/gl_large_text.rs", "let bo = unsafe {", "let bo = {")
+        out = self.assertRefused("fence", "crates/vigil-gl/examples/gl_large_text.rs unsafe")
         self.assertIn("lower it with --update", out)
         code, out = self.gate("fence", "--update")
         self.assertEqual(code, 0, out)
