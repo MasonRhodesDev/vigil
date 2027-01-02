@@ -11,6 +11,7 @@ repository.workspace = true
 vigil-log.workspace = true
 libc.workspace = true
 slint-idle-runtime.workspace = true
+span-lines.workspace = true
 tracing.workspace = true
 vigil-core.workspace = true
 vigil-config.workspace = true
@@ -21,6 +22,9 @@ wayland-client.workspace = true
 wayland-protocols.workspace = true
 wayland-scanner.workspace = true
 wayland-backend.workspace = true
+
+[dev-dependencies]
+tracing-subscriber.workspace = true
 
 [lints]
 workspace = true

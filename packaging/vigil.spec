@@ -1,7 +1,7 @@
 %bcond_without check
 
 Name:           vigil
-Version:        0.5.2
+Version:        0.5.3
 Release:        1%{?dist}
 Summary:        Compositor-less greetd greeter and matching session lockscreen
 License:        GPL-3.0-only
@@ -98,6 +98,13 @@ getent group monitor-profiles >/dev/null || groupadd -r monitor-profiles || :
 %dir %attr(2775,root,monitor-profiles) %{_sysconfdir}/monitor-profiles
 
 %changelog
+* Fri Jan 01 2027 Mason Rhodes <mrhodesdev@gmail.com> - 0.5.3-1
+- Security: the lock screen no longer writes a log record for each key
+  press, and its records of password entry carry no exact times
+  (#171, #176). The passwords themselves were never in the log.
+- Update zbus, the D-Bus library, for RUSTSEC-2026-0752. It concerns programs
+  that offer D-Bus services, and vigil only calls them (#168).
+
 * Tue Dec 29 2026 Mason Rhodes <mrhodesdev@gmail.com> - 0.5.2-1
 - Security: update zbus, the D-Bus library, for RUSTSEC-2026-0740. Another
   local account could cut the greeter or the lock screen off from system

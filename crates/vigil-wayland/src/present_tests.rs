@@ -15,6 +15,10 @@ use wayland_client::protocol::{wl_compositor, wl_output, wl_shm, wl_surface};
 use wayland_client::{Connection, EventQueue, Proxy};
 use wayland_protocols::ext::session_lock::v1::client::ext_session_lock_manager_v1::ExtSessionLockManagerV1;
 
+use tracing_subscriber::layer::{Context, SubscriberExt as _};
+use vigil_core::InputEvent;
+use vigil_flow::{FlowEvent, FlowPhase, LockOutcome};
+
 use super::{App, FRAME, LockSession, OutputId, OutputInfo, Runtime, WaitDecision};
 
 // A compositor that never answers: the client may bind and create whatever
@@ -394,4 +398,73 @@ fn a_retry_for_a_departed_output_cannot_steer_the_loop() {
         None,
         "a retry with no live output must not be considered"
     );
+}
+
+#[derive(Clone, Default)]
+struct Records(Arc<Mutex<Vec<&'static str>>>);
+
+impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for Records {
+    fn on_new_span(
+        &self,
+        attrs: &tracing::span::Attributes<'_>,
+        _: &tracing::span::Id,
+        _: Context<'_, S>,
+    ) {
+        self.0.lock().unwrap().push(attrs.metadata().name());
+    }
+
+    fn on_event(&self, event: &tracing::Event<'_>, _: Context<'_, S>) {
+        self.0.lock().unwrap().push(event.metadata().name());
+    }
+}
+
+fn recorded(work: impl FnOnce()) -> Vec<&'static str> {
+    let records = Records::default();
+    let subscriber = tracing_subscriber::registry().with(records.clone());
+    tracing::subscriber::with_default(subscriber, work);
+    std::mem::take(&mut *records.0.lock().unwrap())
+}
+
+#[test]
+fn typing_into_the_lock_records_nothing_at_any_detail() {
+    let mut h = Harness::new();
+    let lock = h.lock_surface();
+    h.change();
+    let committing = recorded(|| h.app.tick());
+    assert!(
+        committing.contains(&"frame.present") && committing.contains(&"flow.wait"),
+        "frames before the lock are still recorded: {committing:?}"
+    );
+    h.app.raise(FlowEvent::LockConfirmed);
+    h.app.tick();
+    assert_eq!(h.app.flow.phase(), FlowPhase::Locked);
+
+    let shown = h.commits(lock);
+    for letter in "made up words".chars() {
+        for pressed in [true, false] {
+            let typed = recorded(|| {
+                h.app.deliver_input(InputEvent::Key {
+                    keysym: u32::from(letter),
+                    utf8: pressed.then(|| letter.to_string().as_str().into()),
+                    pressed,
+                });
+                h.change();
+                std::thread::sleep(FRAME);
+                h.app.tick();
+            });
+            assert!(typed.is_empty(), "a key left a record: {typed:?}");
+        }
+    }
+    assert!(h.commits(lock) > shown, "no key repainted the panel");
+    assert_eq!(h.app.flow.phase(), FlowPhase::Locked);
+
+    let unlock = recorded(|| {
+        h.app.raise(FlowEvent::AuthOk);
+        h.app.tick();
+    });
+    assert!(
+        unlock.contains(&"flow.input") && unlock.contains(&"flow.transition"),
+        "the unlock itself is still recorded: {unlock:?}"
+    );
+    assert_eq!(h.app.outcome, Some(LockOutcome::Unlocked));
 }

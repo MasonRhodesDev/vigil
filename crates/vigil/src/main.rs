@@ -1905,7 +1905,6 @@ impl App {
                     }
                 }
             }
-            let debug_frames = std::env::var_os("VIGIL_DEBUG_FRAMES").is_some();
             let started = Instant::now();
             if !window.scene_needs_present() {
                 match presenter.flush_cursor() {
@@ -1926,11 +1925,7 @@ impl App {
                 let Canvas::Cpu(mut target) = canvas else {
                     return window.render(canvas);
                 };
-                let (mid, row_len) = (
-                    target.stride * (target.height as usize / 2),
-                    target.width as usize * 4,
-                );
-                let drew = match (fade, splash.as_ref()) {
+                match (fade, splash.as_ref()) {
                     (Some(alpha), Some(sp)) => composed(scratch, &mut target, |frame| {
                         let drew = window.render_if_needed(FrameTarget {
                             buffer: &mut frame.buffer[..],
@@ -1959,13 +1954,7 @@ impl App {
                         }
                         drew
                     }
-                };
-                if drew && debug_frames {
-                    let row = &target.buffer[mid..mid + row_len];
-                    let sum: u64 = row.iter().map(|&b| b as u64).sum();
-                    vigil_log::say!("vigil: frame drawn, mid-row byte sum {sum}");
                 }
-                drew
             }) {
                 Ok(drew) => {
                     if drew {
@@ -2438,9 +2427,6 @@ fn run() -> Result<i32, String> {
             Generic::new(input_fd, Interest::READ, Mode::Level),
             |_, _, app: &mut App| {
                 let events = app.input.dispatch();
-                if std::env::var_os("VIGIL_DEBUG_FRAMES").is_some() && !events.is_empty() {
-                    vigil_log::say!("vigil: input ready: {} event(s)", events.len());
-                }
                 let had_events = !events.is_empty();
                 app.route(events);
                 if had_events && let Some(panel) = app.panel {

@@ -45,8 +45,8 @@ def main(path, trace_id):
     check(all("\n" not in m for _, _, m, _ in records), "no record was split or merged")
 
     spans = [f for _, f, _, _ in records if "span" in f]
-    required = {"trace", "id", "parent", "seq", "t_us", "dur_us"}
-    incomplete = [f for f in spans if not required <= set(f)]
+    required = {"trace", "id", "parent", "seq", "dur_us"}
+    incomplete = [f for f in spans if not required <= set(f) or ("t_us" in f) == ("grain_us" in f)]
     check(not incomplete, "every span record kept its full field set",
           f"{len(incomplete)} incomplete")
 
@@ -67,6 +67,8 @@ def main(path, trace_id):
 
     sessions = [f for _, f, _, _ in records if f.get("span") == "lock.session"]
     check(len(sessions) == 1, "exactly one lock.session record", f"got {len(sessions)}")
+    check(all("grain_us" in f for f in spans),
+          "every span of the session has a coarse duration")
     check(bool(sessions) and "outcome" in sessions[0],
           "the session recorded its outcome",
           sessions[0].get("span", "") if sessions else "no session record")
